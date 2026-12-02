@@ -2,20 +2,23 @@ import { Visualization } from "./Visualization.tsx";
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import { BookOpen, Check, Copy, ImageOff, Maximize2 } from "lucide-react";
 
-import { foldCode, mathNestsTooDeep, parseInline, parseMarkdown, type InlineNode, LIST_NUMBER_LIMIT, type ListBlock, type MarkdownBlock } from "../../shared/markdown.ts";
+import { foldCode, healStreamingMarkdown, mathNestsTooDeep, parseInline, parseMarkdown, type InlineNode, LIST_NUMBER_LIMIT, type ListBlock, type MarkdownBlock } from "../../shared/markdown.ts";
 import { codeIsFilePath, OpenFileContext, splitFilePaths } from "../lib/filePaths.ts";
 import { CodeFileName, FilePathLink } from "./FilePathLink.tsx";
 import { fileUriPath } from "../../shared/fileUri.ts";
 import { shouldOpenWebPage, WebPanelContext } from "../lib/webPanel.ts";
-import { MachineContext } from "../lib/machineContext.tsx";
+import { MachineContext, MachineRosterContext } from "../lib/machineContext.tsx";
 import { CHAT_HIGHLIGHT_LIMIT, languageForFence } from "../lib/highlight.ts";
 import { HighlightedCode } from "./HighlightedCode.tsx";
+import { showFoldedBlock, useFindableTail } from "../lib/textFold.ts";
 import { useT } from "../lib/i18n.ts";
 import { useResourceUrlState } from "../lib/useResourceUrl.ts";
 import { type MarkdownImagePreview } from "../lib/markdownImages.ts";
 import { imageSlotStyle, standaloneImage } from "../lib/imageBox.ts";
 import { formatBytes } from "../lib/bridgeProgress.ts";
 import { MermaidLightbox } from "./MermaidLightbox.tsx";
+import { drawnMermaid } from "../lib/mermaidCache.ts";
+import { useDarkTheme, useThemeKey } from "../lib/documentTheme.ts";
 import { svgFigurePalette, svgFigureUrl } from "../lib/svgFigure.ts";
 import { copyText } from "../lib/clipboard.ts";
 import { lazyChunk } from "../lib/lazyChunk.ts";
@@ -23,7 +26,7 @@ import type { SkillMatcher } from "../lib/skillMentions.ts";
 import { previewChunks } from "../lib/textPreview.ts";
 import type { GalleryImage } from "../lib/imageViewer.ts";
 import { useSettings } from "../lib/settings.ts";
-import { ExternalLink, isWebLink, openExternal } from "../lib/externalLink.ts";
+import { ExternalLink, isWebLink, openExternal, openRemoteLoopbackLink } from "../lib/externalLink.ts";
 
 const SkillMatcherContext = createContext<SkillMatcher | null>(null);
 
@@ -67,32 +70,30 @@ type MermaidRender = typeof import("../lib/mermaid.ts").renderMermaid;
 
 const loadMermaid: () => Promise<MermaidRender> = lazyChunk(() => import("../lib/mermaid.ts").then((module) => module.renderMermaid));
 
-function useDarkTheme(): boolean {
-  const [dark, setDark] = useState(() => document.documentElement.dataset.theme !== "light");
-  useEffect(() => {
-    const root = document.documentElement;
-    const observer = new MutationObserver(() => setDark(root.dataset.theme !== "light"));
-    observer.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
-    return () => observer.disconnect();
-  }, []);
-  return dark;
-}
-
 function MermaidDiagram({ value }: { value: string }) {
   const t = useT();
-  const [svg, setSvg] = useState<string | null>(null);
-  const [zoomed, setZoomed] = useState(false);
   const dark = useDarkTheme();
+  // a diagram drawn before is drawn at once, so the chat list mounting it again keeps its height
+  const [shown, setShown] = useState<{ value: string; dark: boolean; svg: string | null; failed?: true }>(() => ({ value, dark, svg: drawnMermaid(value, dark) }));
+  const [zoomed, setZoomed] = useState(false);
   useEffect(() => {
+    // runs again when what is shown changes too: a render for another source that lands late is replaced
+    if (shown.value === value && shown.dark === dark && (shown.svg !== null || shown.failed)) return;
+    const drawn = drawnMermaid(value, dark);
+    if (drawn !== null) {
+      setShown({ value, dark, svg: drawn });
+      return;
+    }
     let live = true;
     const timer = window.setTimeout(() => {
       loadMermaid().then((render) => render(value, dark)).then(
-        (markup) => { if (live) setSvg(markup); },
-        () => { if (live) setSvg(null); },
+        (markup) => { if (live) setShown({ value, dark, svg: markup }); },
+        () => { if (live) setShown({ value, dark, svg: null, failed: true }); },
       );
     }, 300);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [value, dark]);
+  }, [value, dark, shown]);
+  const { svg } = shown;
   if (svg === null) return <CodeBlock language="mermaid" value={value} />;
   return (
     <div className="markdown-mermaid-frame">
@@ -105,16 +106,6 @@ function MermaidDiagram({ value }: { value: string }) {
   );
 }
 
-function useThemeRevision(): number {
-  const [revision, setRevision] = useState(0);
-  useEffect(() => {
-    const observer = new MutationObserver(() => setRevision((value) => value + 1));
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-palette", "style", "class"] });
-    return () => observer.disconnect();
-  }, []);
-  return revision;
-}
-
 /**
  * A ```svg fence drawn as the figure it is (lib/svgFigure.ts), as an image so its markup never
  * joins the page. Until it is a whole figure (a reply still streaming) or when it does not draw,
@@ -122,10 +113,10 @@ function useThemeRevision(): number {
  */
 function SvgFigure({ value }: { value: string }) {
   const t = useT();
-  const revision = useThemeRevision();
+  const theme = useThemeKey();
   const [zoomed, setZoomed] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
-  const paletteKey = useMemo(() => JSON.stringify(svgFigurePalette((property) => getComputedStyle(document.documentElement).getPropertyValue(property))), [revision]);
+  const paletteKey = useMemo(() => JSON.stringify(svgFigurePalette((property) => getComputedStyle(document.documentElement).getPropertyValue(property))), [theme]);
   const palette = useMemo(() => JSON.parse(paletteKey) as ReturnType<typeof svgFigurePalette>, [paletteKey]);
   const src = useMemo(() => svgFigureUrl(value, palette), [value, palette]);
   if (src === null || failed === src) return <CodeBlock language="svg" value={value} />;
@@ -265,12 +256,18 @@ function Inline({ nodes, interactive = true, standalone = false }: { nodes: Inli
   const skillMatcher = useContext(SkillMatcherContext);
   const openWebPage = useContext(WebPanelContext);
   const machineId = useContext(MachineContext);
+  const roster = useContext(MachineRosterContext);
   const { settings } = useSettings();
   const webClick = (href: string) => (event: MouseEvent<HTMLAnchorElement>): void => {
     if (shouldOpenWebPage(event, href, openWebPage, machineId)) event.preventDefault();
-    else if (settings.reuseExternalLinkTab && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.altKey && isWebLink(href)) {
-      event.preventDefault();
-      openExternal(href, "link", true);
+    else if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.altKey && isWebLink(href)) {
+      const machine = roster?.current.find((candidate) => candidate.id === machineId);
+      const forwarded = openRemoteLoopbackLink(href, machine);
+      if (forwarded) event.preventDefault();
+      else if (settings.reuseExternalLinkTab) {
+        event.preventDefault();
+        openExternal(href, "link", true);
+      }
     }
   };
   return <>{nodes.map((node, index) => {
@@ -319,10 +316,12 @@ function List({ block }: { block: ListBlock }) {
   let widest = first + block.items.length - 1;
   if (block.ordered) for (const item of block.items) if (item.number !== undefined && item.number > widest) widest = item.number;
   const digits = block.ordered ? String(widest).length : 1;
+  // a task's box hangs in the indent too, so a list holding one is indented for it (ChatView.css)
+  const tasks = block.items.some((item) => item.checked !== undefined);
   const t = useT();
   const id = useId();
   return (
-    <Tag className="markdown-list" start={block.ordered ? block.start : undefined} style={digits > 1 ? { "--markdown-list-digits": digits } as CSSProperties : undefined}>
+    <Tag className={tasks ? "markdown-list markdown-task-list" : "markdown-list"} start={block.ordered ? block.start : undefined} style={digits > 1 ? { "--markdown-list-digits": digits } as CSSProperties : undefined}>
       {block.items.map((item, index) => (
         <li key={index} value={block.ordered ? item.number : undefined} className={item.checked === undefined ? undefined : "markdown-task"}>
           {/* a task's box shows its state; the agent's text owns it, so it cannot be ticked here. Drawn,
@@ -350,6 +349,8 @@ function CodeBlock({ language, value }: { language: string; value: string }) {
   const [expanded, setExpanded] = useState(false);
   const block = useRef<HTMLDivElement>(null);
   const fold = useMemo(() => foldCode(value), [value]);
+  const folded = fold !== null && !expanded;
+  const tail = useFindableTail<HTMLSpanElement>(folded, setExpanded);
   const copy = async (): Promise<void> => {
     const ok = await copyText(value);
     setCopied(ok);
@@ -364,9 +365,7 @@ function CodeBlock({ language, value }: { language: string; value: string }) {
   useLayoutEffect(() => {
     if (!folding.current) return;
     folding.current = false;
-    const node = block.current;
-    const view = node?.closest(".chat-view");
-    if (node && view && node.getBoundingClientRect().top < view.getBoundingClientRect().top) node.scrollIntoView({ block: "start" });
+    showFoldedBlock(block.current);
   }, [expanded]);
   return (
     <div className="markdown-code" ref={block}>
@@ -377,7 +376,8 @@ function CodeBlock({ language, value }: { language: string; value: string }) {
         </button>
       </div>
       {copyFailed && <p className="markdown-code-error" role="alert">{t("Couldn't copy. Select the text and copy it manually.")}</p>}
-      <HighlightedCode code={fold !== null && !expanded ? fold.head : value} language={grammar} limit={CHAT_HIGHLIGHT_LIMIT} open={plain ? open : null} />
+      <HighlightedCode code={folded ? fold.head : value} language={grammar} limit={CHAT_HIGHLIGHT_LIMIT} open={plain ? open : null} />
+      {folded && tail.findable && <span ref={tail.ref} className="markdown-code-tail">{value.slice(fold.head.length)}</span>}
       {fold !== null && (
         <button type="button" className="markdown-code-more" aria-expanded={expanded} onClick={toggle}>
           {expanded ? t("Show less") : t("Show all {n} lines", { n: fold.lines })}
@@ -424,11 +424,12 @@ function Blocks({ blocks }: { blocks: MarkdownBlock[] }) {
   })}</>;
 }
 
-export const Markdown = memo(function Markdown({ children, className, html = false, skills = null, visualizations = false }: {
+/** `streaming`: the text is a reply still arriving, its last line drawn as it will read once whole (healStreamingMarkdown). */
+export const Markdown = memo(function Markdown({ children, className, html = false, skills = null, visualizations = false, streaming = false }: {
   children: string; className?: string; html?: boolean; skills?: SkillMatcher | null;
-  visualizations?: boolean;
+  visualizations?: boolean; streaming?: boolean;
 }) {
-  const blocks = useMemo(() => parseMarkdown(children, 0, html, visualizations), [children, html, visualizations]);
+  const blocks = useMemo(() => parseMarkdown(streaming ? healStreamingMarkdown(children) : children, 0, html, visualizations), [children, html, visualizations, streaming]);
   // always a provider, which passes on the names around it when it has none of its own: the pane's skill names
   // load after its text, and a tree that changed shape then would mount every message again, a decoded image
   // dropping back to its loading slot

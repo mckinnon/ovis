@@ -421,6 +421,19 @@ describe("an account join on this PC's own window", () => {
   });
 });
 
+describe("what a member is told of a waiting request", () => {
+  it("is told it once, with the fields main sends and not one more", () => {
+    const f = fixture();
+    const approvals = f.open();
+    approvals.ask("Tablet", "654321", f.clock.at + 90_000, { intent: "account", key: "k2", deviceId: "d2", membersOnly: true });
+    const told: unknown[] = [];
+    const stop = approvals.subscribeRemote((list) => told.push(list));
+    expect(told).toHaveLength(1);
+    expect(Object.keys(approvals.remoteList()[0]!).sort()).toEqual(["choices", "expires_at", "id", "intent", "key", "label"]);
+    stop();
+  });
+});
+
 describe("what this PC's own window may decide", () => {
   it("is never a vouched PC or a plain pairing, even one taken outside the window", () => {
     const f = fixture();

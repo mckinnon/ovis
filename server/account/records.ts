@@ -41,12 +41,16 @@ function apply(store: DeviceStore, record: AccountRecord, serverId: string | nul
   if (record.kind === "link") return refused("link_not_owner");
   if (store.accountError !== null) return refused("account_unavailable");
   const account = store.account();
-  if (account !== null && account !== record.account) return refused("account_mismatch");
+  // Only a self-leave can act on a kept row of another account, and never while locked.
+  const oldSigner = record.kind === "remove" && record.signer === record.key
+    ? store.beforeMoveSigner(record.key, record.account) : null;
+  if (account !== null && account !== record.account && oldSigner === null) return refused("account_mismatch");
+  if (oldSigner !== null && store.accountLocked()) return refused("signer_not_member");
   // A lock can hide the signer as well. It is a final refusal, not a missing signer to retry.
   const closed = record.kind === "add" && !store.admits(record.key);
   // a member of any role may sign the remove of its own key: that is how a device leaves (docs/account.md)
   const leaving = record.kind === "remove" && record.signer === record.key;
-  const signer = store.accountSigner(record.signer, record.account, leaving);
+  const signer = oldSigner ?? store.accountSigner(record.signer, record.account, leaving);
   if (!signer) return refused(closed ? "closed" : "signer_not_member");
   if (record.kind === "remove" && store.opensAll()) {
     if (gates?.held(record.signer, !leaving)) return refused("removal_pending");
@@ -161,7 +165,7 @@ export async function applyEnrollment(store: DeviceStore, values: readonly unkno
     for (const index of adds) {
       const verified = record(index);
       const heldBack = moved || (store.opensAll() && verified.kind === "add" && (undecided.has(verified.signer) || undecided.has(verified.key)));
-      const outcome = heldBack ? deferAdd(verified) : verified.kind === "add" && store.opensAll()
+      const outcome: RecordOutcome = heldBack ? deferAdd(verified) : verified.kind === "add" && store.opensAll()
         ? deferAdd(verified, options.wait) : apply(store, verified, serverId, now, gates);
       outcomes[index] = outcome;
       if (outcome.outcome === "refused" && outcome.code === "signer_not_member") next.push(index);
@@ -233,6 +237,7 @@ const SET_UP_FOR_ANOTHER_ACCOUNT_WAITING = "This PC was set up for another Ovis 
 const CODE_FOR_ANOTHER_ACCOUNT = "This PC's pairing code was made for another Ovis account than the one this device is signed in to. Sign in to that account on this device, then pair again.";
 
 /** What a device that waited to link reads when no account was named for this PC: the way on is on the PC too. */
+const ADD_AT_PC = "This PC left its Ovis account. Add it again on the PC itself: sign in there and add it to your account, or run `ovis add` there.";
 const SET_UP_FOR_NO_ACCOUNT = "This PC is not set up for an Ovis account yet. Sign in on the PC and add it to your account, or run `ovis add` there; then scan its QR code again.";
 
 /** What a device reads when its account's service has no word from that account about this device. */
@@ -261,6 +266,13 @@ function look(store: DeviceStore, link: LinkRecord, deviceId: string, arrival: L
   if (arrival.provisional && !waits) return { refused: "link_required" };
   const account = store.account();
   if (account !== null && account !== link.account) return { refused: "account_mismatch" };
+  // A PC its account stopped listing joins one again only by an add made at the PC: its own press, a code it issued
+  // itself, or digits its own screen approved since. A device it kept paired, or a code such a device asked for,
+  // brings it into none
+  if (account === null && store.addAtPcRequired() && !(arrival.pinned !== null && store.issuedAtPc(arrival.pinned)) && !store.approvedAtPcSinceClear(deviceId)) {
+    if (waits) store.turnAway(deviceId, "account_mismatch", link.account);
+    return { refused: "account_mismatch", message: ADD_AT_PC };
+  }
   // A device that already drives this PC is held to the code made for a PC in no account that lived when its link
   // came, and to none that came since: if that is no longer the code alive (it ended, another replaced it, the PC
   // joined an account meanwhile), nothing changes for it
@@ -342,7 +354,9 @@ export async function applyLink(store: DeviceStore, value: unknown, session: { d
   if (store.isTombstoned(link.key) && !(waits && link.key === link.old_key && !store.removedByAccount(link.key))) return { refused: "tombstoned" };
   // a row moving to a key this PC holds back would let that key in without anyone approving it here
   if (link.key !== link.old_key && rules.gates?.held(link.key)) return { refused: "removal_pending" };
-  if (store.keyHeldByOther(link.key, deviceId)) return { refused: "key_in_use" };
+  // a row that waits with the key of a pairing this PC already has is that device, pairing again: its link renews it
+  const renews = waits && link.key === link.old_key && store.pairingsRenewedBy(link.key) !== null;
+  if (store.keyHeldByOther(link.key, deviceId) && !renews) return { refused: "key_in_use" };
   const takeBack = waits ? rules.barrier?.() : undefined;
   let device: PairedDevice | null = null;
   try { device = store.linkAccountKey(deviceId, link.old_key, link.key, link.account, sessionId, vouched); }

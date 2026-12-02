@@ -21,7 +21,7 @@ import { useSettings } from "../lib/settings.ts";
 import { AgentMark } from "./AgentMark.tsx";
 import { OvisMark } from "./OvisMark.tsx";
 import { displayPaneTitle, StatusBadge } from "./Sidebar.tsx";
-import { PAGES } from "./SettingsDialog.tsx";
+import { useSettingsPages } from "./SettingsDialog.tsx";
 import { folderName, taskTitle, unsaidLine } from "../lib/paneName.ts";
 import { agentTabName } from "../lib/sidebarAgents.ts";
 import { autoTabLabel, customTabLabel, tabLabel } from "../lib/tabName.ts";
@@ -41,9 +41,8 @@ import { browseEntries, folderQuery, folderQueryFor, homeRelative, matchFolders,
 import { currentSidebarPins, subscribeSidebarPins } from "../lib/sidebarPins.ts";
 import { recentDirectories } from "../lib/recent-directories.ts";
 
-import { availableTarget, groupMachinePanes, loadRecentTargets, rankMachinePanes, recentTargets, rememberTarget, targetKey, RECENT_KEY, type MachineBranches, type MachinePane, type RecentPane } from "../lib/machinePalette.ts";
+import { availableTarget, groupMachinePanes, loadRecentTargets, rankMachinePanes, recentTargets, rememberTarget, targetKey, RECENT_KEY, RECENT_SHOWN, type MachineBranches, type MachinePane, type RecentPane } from "../lib/machinePalette.ts";
 import { worktreeWorkspaceSignature, type WorkspaceBranch } from "../lib/worktreeBranches.ts";
-const RECENT_SHOWN = 3;
 const FOLDERS_SHOWN = 5;
 
 interface CommandPaletteProps {
@@ -60,6 +59,8 @@ interface CommandPaletteProps {
   /** this device may only watch: the PCs refuse it their checkouts, so no branch is read (#2250) */
   watching?: boolean;
   inboxMode?: boolean;
+  /** this PC runs herdr-core, so Settings → Agent calls is listed (SettingsDialog useSettingsPages) */
+  agentCalls?: boolean;
 }
 
 interface PaletteAction {
@@ -159,13 +160,14 @@ export function paletteUse(id: string, inInbox: boolean): TelemetryAction | unde
   return id === "inbox-mode" && inInbox ? undefined : PALETTE_ACTIONS[id];
 }
 
-export function CommandPalette({ open, initialQuery = "", onClose, machines, onSelect, snapshot, online, selectedPaneId, view, actions, watching = false, inboxMode = false }: CommandPaletteProps) {
+export function CommandPalette({ open, initialQuery = "", onClose, machines, onSelect, snapshot, online, selectedPaneId, view, actions, watching = false, inboxMode = false, agentCalls = false }: CommandPaletteProps) {
   const t = useT();
   const { settings } = useSettings();
   const firstLines = useSyncExternalStore(subscribeTabLabels, shownTabLabels, shownTabLabels);
   const machineId = useMachineId();
   const api = useMachineApi();
   const touch = useMediaQuery("(pointer: coarse)");
+  const settingsPages = useSettingsPages(agentCalls && machineId === "local");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<PaletteStatusFilter>("all");
   const [selection, setSelection] = useState<PaletteSelection>(NO_SELECTION);
@@ -345,8 +347,8 @@ export function CommandPalette({ open, initialQuery = "", onClose, machines, onS
   ], [actions, overDialog, surface, splitPane, zoomPane, tabPanes, zoom, view, t, selectedPaneId, inboxMode, tabShown, renameOffered, worktreeHere, historyHere, online, browseTo, browseStart, home]);
 
   const settingsActions = useMemo(() => {
-    const icons = new Map(PAGES.map(({ id, icon }) => [id, icon]));
-    const entries = settingsPageEntries(t);
+    const icons = new Map(settingsPages.map(({ id, icon }) => [id, icon]));
+    const entries = settingsPageEntries(t).filter(({ id }) => icons.has(id));
     const pageLabel = new Map(entries.filter((entry) => entry.section === undefined).map((entry) => [entry.id, entry.label]));
     return entries.map(({ id, section, label, aliases }) => ({ action: {
       id: section === undefined ? `settings-${id}` : `settings-${id}-${section}`,
@@ -355,7 +357,7 @@ export function CommandPalette({ open, initialQuery = "", onClose, machines, onS
       icon: icons.get(id) ?? Settings,
       run: () => { requestSettingsPage({ page: id, section }); actions.openSettings(); },
     } satisfies PaletteAction, aliases }));
-  }, [actions, t]);
+  }, [actions, settingsPages, t]);
   const aliasesByAction = useMemo(() => actionAliases(t), [t]);
   const selectedWorkspace = selectedPane?.workspace_id ?? null;
   const moveActions = useMemo<PaletteAction[]>(() => selectedTab === null || selectedWorkspace === null || tabPanes !== 1 || !moveOffered ? [] : moveDestinations(snapshot?.workspaces ?? [], selectedPane, selectedWorkspace)

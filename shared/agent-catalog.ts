@@ -115,7 +115,7 @@ export interface AgentCatalogEntry {
 
 /** What GET /api/agent-catalog found for one agent on the PC it asked. */
 export interface AgentInstallState {
-  /** Configured CLI authentication mode, when known. Does not verify a credential. */
+  /** Antigravity is configured to use a Gemini API key; does not verify a credential. */
   auth_mode?: "gemini-api-key";
   /** null: this platform cannot tell (detect.unreliable_on) */
   installed: boolean | null;
@@ -163,19 +163,18 @@ export function catalogRow({ install, no_install, ...entry }: AgentCatalogEntry,
   return { ...entry, install: install[platform], no_install: install[platform] === null ? no_install[platform] ?? null : null, state };
 }
 
-export function agentRuns(state: AgentInstallState): boolean {
-  return state.installed === true && state.version_error !== "failed" && state.version_error !== "timeout";
-}
+export { agentRuns } from "./agent-names.ts";
 
 export function catalogPlatform(platform: string): CatalogPlatform | null {
   return platform === "darwin" ? "macos" : platform === "linux" ? "linux" : platform === "win32" ? "windows" : null;
 }
 
 const VERSION = /\d+\.\d+(?:\.\d+)?/;
+const REPORTED_VERSION = new RegExp(`${VERSION.source}(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?`);
 
 /** The first dotted version in what a version flag printed ("codex-cli 0.163.0", "omp/18.8.7", "2.1.311 (Claude Code)"). */
-export function parseVersion(output: string): string | null {
-  return VERSION.exec(output)?.[0] ?? null;
+export function parseVersion(output: string, format: "numeric" | "reported" = "numeric"): string | null {
+  return (format === "reported" ? REPORTED_VERSION : VERSION).exec(output)?.[0] ?? null;
 }
 
 export function meetsMinVersion(version: string, min: string): boolean {
@@ -214,6 +213,9 @@ export const APPROVED_COMMANDS: ReadonlySet<string> = new Set([
   "windows|irm https://claude.ai/install.ps1 | iex",
   "windows|curl -fsSL https://claude.ai/install.cmd -o install.cmd && install.cmd && del install.cmd",
   "windows|winget install Anthropic.ClaudeCode",
+  "macos|curl -fsSL https://app.factory.ai/cli | sh",
+  "linux|curl -fsSL https://app.factory.ai/cli | sh",
+  "windows|irm https://app.factory.ai/cli/windows | iex",
   "macos|curl -fsSL https://chatgpt.com/codex/install.sh | sh",
   "macos|npm install -g @openai/codex",
   "macos|brew install --cask codex",
@@ -247,6 +249,14 @@ export const APPROVED_COMMANDS: ReadonlySet<string> = new Set([
   "linux|curl -fsSL https://antigravity.google/cli/install.sh | bash",
   "windows|irm https://antigravity.google/cli/install.ps1 | iex",
   "windows|curl -fsSL https://antigravity.google/cli/install.cmd -o install.cmd && install.cmd && del install.cmd",
+  "macos|npm install -g @google/gemini-cli",
+  "macos|brew install gemini-cli",
+  "linux|npm install -g @google/gemini-cli",
+  "linux|brew install gemini-cli",
+  "windows|npm install -g @google/gemini-cli",
+  "macos|curl -fsSL https://cli.kiro.dev/install | bash",
+  "linux|curl -fsSL https://cli.kiro.dev/install | bash",
+  "windows|irm 'https://cli.kiro.dev/install.ps1' | iex",
   "macos|curl -fsSL https://omp.sh/install | sh",
   "linux|curl -fsSL https://omp.sh/install | sh",
   "windows|irm https://omp.sh/install.ps1 | iex",
@@ -289,11 +299,9 @@ export const APPROVED_COMMANDS: ReadonlySet<string> = new Set([
   "linux|brew install qwen-code",
   "windows|irm https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.ps1 | iex",
   "windows|npm install -g @qwen-code/qwen-code@latest",
-  "macos|npm install -g @google/gemini-cli",
-  "macos|brew install gemini-cli",
-  "linux|npm install -g @google/gemini-cli",
-  "linux|brew install gemini-cli",
-  "windows|npm install -g @google/gemini-cli",
+  "macos|curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh",
+  "linux|curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh",
+  "windows|irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex",
 ]);
 
 /** An allowed address: HTTPS, a host, and a path on it, so a prefix can never stand for a whole host. */
@@ -355,6 +363,7 @@ const DSH_VERSIONS = "dsh 0.2.1-rc.5 refuses dsh-tui 0.17.0 as an untested pair 
 const CURL_BASH: readonly InstallRequirement[] = [{ tool: "curl" }, { tool: "bash" }];
 const CURL_SH: readonly InstallRequirement[] = [{ tool: "curl" }, { tool: "sh" }];
 const POWERSHELL: readonly InstallRequirement[] = [{ tool: "powershell" }];
+const GEMINI_NODE: readonly InstallRequirement[] = [{ tool: "node", min: "20.0.0" }, { tool: "npm" }];
 
 export const COMMAND_TESTS: Readonly<Record<string, readonly CommandTest[]>> = {
   "windows|irm https://claude.ai/install.ps1 | iex": [
@@ -773,7 +782,7 @@ const CATALOG_ENTRIES: readonly AgentCatalogEntry[] = [
     packages: ["brew:devin-cli"],
     sources: [source("https://docs.devin.ai/cli/index"), source("https://docs.devin.ai/cli/reference/commands")],
     detect: { binaries: ["devin"], version_args: ["--version"], install_dirs: { macos: ["~/.local/bin"], linux: ["~/.local/bin"] } },
-    sign_in: { provider: null, command: ["devin", "auth", "login"], in_agent: null, api_keys: [], required: true },
+    sign_in: { provider: "devin", command: ["devin", "auth", "login"], in_agent: null, api_keys: [], required: true },
     after_install: [],
     min_version: null,
   },
@@ -814,6 +823,47 @@ const CATALOG_ENTRIES: readonly AgentCatalogEntry[] = [
     sources: [source("https://antigravity.google/docs/getting-started?tab=cli"), source("https://github.com/google-antigravity/antigravity-cli")],
     detect: { binaries: ["agy"], version_args: ["--version"], install_dirs: { macos: ["~/.local/bin"], linux: ["~/.local/bin"], windows: ["%LOCALAPPDATA%/agy/bin"] } },
     sign_in: { provider: "antigravity", command: null, in_agent: "Google sign-in on first start", api_keys: ["GEMINI_API_KEY"], required: true },
+    after_install: [],
+    min_version: null,
+  },
+  {
+    id: "gemini",
+    name: "Gemini CLI",
+    vendor: "Google",
+    kind: "harness",
+    description: "Google's open-source coding agent for the terminal.",
+    install: {
+      macos: only(method("posix", "npm install -g @google/gemini-cli", GEMINI_NODE), method("posix", "brew install gemini-cli", [{ tool: "brew" }])),
+      linux: only(method("posix", "npm install -g @google/gemini-cli", GEMINI_NODE), method("posix", "brew install gemini-cli", [{ tool: "brew" }])),
+      windows: only(method("powershell", "npm install -g @google/gemini-cli", GEMINI_NODE)),
+    },
+    no_install: {},
+    url_prefixes: [],
+    packages: ["npm:@google/gemini-cli", "brew:gemini-cli"],
+    sources: [{ url: "https://geminicli.com/docs/get-started/installation", checked: "2026-11-27" }, { url: "https://github.com/google-gemini/gemini-cli/blob/main/README.md", checked: "2026-11-27" }],
+    detect: { binaries: ["gemini"], version_args: ["--version"] },
+    // Reports its auth selectedType from ~/.gemini/settings.json (or GEMINI_CLI_HOME) with no quota windows.
+    sign_in: { provider: "gemini", command: null, in_agent: "/auth", api_keys: ["GEMINI_API_KEY", "GOOGLE_API_KEY"], required: true },
+    after_install: [],
+    min_version: null,
+  },
+  {
+    id: "kiro",
+    name: "Kiro CLI",
+    vendor: "Amazon Web Services",
+    kind: "harness",
+    description: "Kiro's coding agent for the terminal.",
+    install: {
+      macos: only(method("posix", "curl -fsSL https://cli.kiro.dev/install | bash", CURL_BASH)),
+      linux: only(method("posix", "curl -fsSL https://cli.kiro.dev/install | bash", CURL_BASH, { known_issues: ["Needs glibc 2.34 or later; on an older or musl-based Linux the vendor's page offers a musl build instead."] })),
+      windows: only(method("powershell", "irm 'https://cli.kiro.dev/install.ps1' | iex", POWERSHELL, { known_issues: ["Windows 11 only, in PowerShell or Windows Terminal, not cmd."] })),
+    },
+    no_install: {},
+    url_prefixes: ["https://cli.kiro.dev/install", "https://cli.kiro.dev/install.ps1"],
+    packages: [],
+    sources: [{ url: "https://kiro.dev/docs/getting-started/installation/", checked: "2026-11-27" }, { url: "https://kiro.dev/docs/cli/v3/acp-migration/", checked: "2026-11-27" }],
+    detect: { binaries: ["kiro-cli"], version_args: ["--version"], install_dirs: { macos: ["~/.local/bin"], linux: ["~/.local/bin"] } },
+    sign_in: { provider: null, command: ["kiro-cli", "login"], in_agent: null, api_keys: ["KIRO_API_KEY"], required: true },
     after_install: [],
     min_version: null,
   },
@@ -947,6 +997,26 @@ const CATALOG_ENTRIES: readonly AgentCatalogEntry[] = [
     min_version: null,
   },
   {
+    id: "droid",
+    name: "Droid",
+    vendor: "Factory",
+    kind: "harness",
+    description: "Factory's coding agent for the terminal.",
+    install: {
+      macos: only(method("posix", "curl -fsSL https://app.factory.ai/cli | sh", [{ tool: "curl" }])),
+      linux: only(method("posix", "curl -fsSL https://app.factory.ai/cli | sh", [{ tool: "curl" }])),
+      windows: only(method("powershell", "irm https://app.factory.ai/cli/windows | iex", [])),
+    },
+    no_install: {},
+    url_prefixes: ["https://app.factory.ai/cli"],
+    packages: [],
+    sources: [source("https://docs.factory.ai/cli/getting-started/quickstart")],
+    detect: { binaries: ["droid"], version_args: ["--version"], install_dirs: { macos: ["~/.local/bin"], linux: ["~/.local/bin"] } },
+    sign_in: { provider: null, command: null, in_agent: "/login", api_keys: ["FACTORY_API_KEY"], required: true },
+    after_install: [],
+    min_version: null,
+  },
+  {
     id: "muse",
     name: "Muse Code",
     vendor: "Meta",
@@ -1060,30 +1130,31 @@ const CATALOG_ENTRIES: readonly AgentCatalogEntry[] = [
     min_version: null,
   },
   {
-    id: "gemini",
-    name: "Gemini CLI",
-    vendor: "Google",
+    id: "prime-agent",
+    name: "Prime Agent",
+    vendor: "Prime Intellect",
     kind: "harness",
-    description: "Google's open-source terminal agent for Gemini models.",
+    description: "Prime Intellect's coding and research agent, which works through a Python REPL.",
     install: {
-      macos: only(
-        method("posix", "npm install -g @google/gemini-cli", [{ tool: "node", min: "20" }, { tool: "npm" }]),
-        method("posix", "brew install gemini-cli", [{ tool: "brew" }]),
-      ),
-      linux: only(
-        method("posix", "npm install -g @google/gemini-cli", [{ tool: "node", min: "20" }, { tool: "npm" }]),
-        method("posix", "brew install gemini-cli", [{ tool: "brew" }]),
-      ),
-      windows: only(method("powershell", "npm install -g @google/gemini-cli", [{ tool: "node", min: "20" }, { tool: "npm" }])),
+      macos: only(method("posix", "curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh", CURL_SH)),
+      linux: only(method("posix", "curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh", CURL_SH)),
+      windows: only(method("powershell", "irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex", POWERSHELL)),
     },
     no_install: {},
-    url_prefixes: [],
-    packages: ["npm:@google/gemini-cli", "brew:gemini-cli"],
-    sources: [{ url: "https://github.com/google-gemini/gemini-cli#-installation", checked: "2026-11-21" }],
-    detect: { binaries: ["gemini"], version_args: ["--version"] },
-    // Reports its auth selectedType from ~/.gemini/settings.json (or GEMINI_CLI_HOME) with no quota windows.
-    sign_in: { provider: "gemini", command: null, in_agent: "/auth", api_keys: ["GEMINI_API_KEY", "GOOGLE_API_KEY"], required: true },
-    after_install: [],
+    url_prefixes: [
+      "https://app.primeintellect.ai/prime-agent/install.sh",
+      "https://app.primeintellect.ai/prime-agent/install.ps1",
+    ],
+    packages: [],
+    sources: [{ url: "https://github.com/PrimeIntellect-ai/prime-agent#install", checked: "2026-11-28" }],
+    detect: {
+      binaries: ["prime-agent"],
+      version_args: ["--version"],
+      install_dirs: { macos: ["~/.local/bin"], linux: ["~/.local/bin"], windows: ["~/.local/bin"] },
+    },
+    // No usage provider: Prime Agent reports tokens and cost per session, but no plan-usage source.
+    sign_in: { provider: null, command: null, in_agent: "/login", api_keys: [], required: true },
+    after_install: ["Prime Agent downloads its Python runtime with uv the first time it starts, so that start needs the internet."],
     min_version: null,
   },
   {

@@ -3,13 +3,13 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { UsageService, type UsageContext } from "./usage.ts";
+import { handleUsageRequest, UsageService, type UsageContext } from "./usage.ts";
 import { kimiUsage } from "./usage-kimi.ts";
 
 const NOW = Date.parse("2026-09-29T12:00:00Z");
 const HOUR = 3600_000;
 
-type Reply = { status?: number; body?: unknown; headers?: Record<string, string> };
+type Reply = { status?: number; body?: unknown; raw?: string; headers?: Record<string, string>; error?: Error };
 
 let home: string;
 let now: number;
@@ -24,7 +24,8 @@ function context(env: Record<string, string | undefined> = {}): UsageContext {
       requests.push({ url, init });
       const reply = replies.get(url);
       if (!reply) throw new Error(`unexpected request ${url}`);
-      return new Response(JSON.stringify(reply.body ?? {}), { status: reply.status ?? 200, headers: reply.headers });
+      if (reply.error) throw reply.error;
+      return new Response(reply.raw ?? JSON.stringify(reply.body ?? {}), { status: reply.status ?? 200, headers: reply.headers });
     },
     keychain: async () => ({ status: "missing" }),
     run: async () => null,
@@ -147,6 +148,44 @@ describe("kimi usage provider", () => {
     expect(requests.map((request) => request.init?.redirect)).toEqual(["error", "error"]);
   });
 
+  it("says why the limits could not be read: a page that is not its usage, or a redirect it refused", async () => {
+    signInKimi();
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      replies.set(KIMI_USAGE, { raw: "<!DOCTYPE html><title>Just a moment...</title>" });
+      expect((await new UsageService(context(), [kimiUsage]).report()).providers[0]).toMatchObject({ problem: "failed", failure: "bad_response" });
+      // fetch with redirect: "error" rejects with a TypeError when the answer is a redirect
+      replies.set(KIMI_USAGE, { error: new TypeError("fetch failed: unexpected redirect") });
+      expect((await new UsageService(context(), [kimiUsage]).report()).providers[0]).toMatchObject({ problem: "failed", failure: "network" });
+    } finally { console.warn = warn; }
+  });
+
+  it("keeps the last reading when Kimi answers without usages", async () => {
+    signInKimi();
+    replies.set(KIMI_USAGE, usageReply());
+    replies.set(KIMI_ME, { status: 404 });
+    const service = new UsageService(context(), [kimiUsage]);
+    expect((await service.report()).providers[0]!.windows).toHaveLength(4);
+    replies.set(KIMI_USAGE, { body: { code: "internal_error", message: "try again" } });
+    now += 10 * 60_000;
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      expect((await service.report()).providers[0]).toMatchObject({ problem: "failed", failure: "bad_response", windows: [expect.anything(), expect.anything(), expect.anything(), expect.anything()] });
+    } finally { console.warn = warn; }
+  });
+
+  it("names Kimi only to a client that lists it in ?providers=, as a phone app from before it does not", async () => {
+    signInKimi();
+    replies.set(KIMI_USAGE, usageReply());
+    replies.set(KIMI_ME, { status: 404 });
+    const service = new UsageService(context(), [kimiUsage]);
+    const ids = async (path: string) => ((await (await handleUsageRequest(new Request(`http://localhost${path}`), new URL(`http://localhost${path}`), service)).json()) as { providers: { id: string }[] }).providers.map((usage) => usage.id);
+    expect(await ids("/api/usage?providers=claude,kimi")).toEqual(["kimi"]);
+    expect(await ids("/api/usage")).toEqual([]);
+  });
+
   it("reports an expired token without asking the API", async () => {
     signInKimi(join(home, ".kimi-code"), "kimi-code", NOW / 1000 - 60);
     const report = await new UsageService(context(), [kimiUsage]).report();
@@ -179,5 +218,55 @@ describe("kimi usage provider", () => {
     const report = await new UsageService(context(), [kimiUsage]).report();
     expect(report.providers).toEqual([]);
     expect(requests).toEqual([]);
+  });
+
+  it("honors the Retry-After of a 429 from the profile endpoint", async () => {
+    signInKimi(join(home, ".kimi-code"), "kimi-code", NOW / 1000 + 2 * HOUR / 1000);
+    replies.set(KIMI_USAGE, usageReply());
+    replies.set(KIMI_ME, { status: 429, headers: { "retry-after": "3600" } });
+    const service = new UsageService(context(), [kimiUsage]);
+    const first = await service.report();
+    expect(first.providers).toMatchObject([{ id: "kimi", problem: "rate_limited", windows: [] }]);
+    expect(requests.map((request) => request.url)).toEqual([KIMI_USAGE, KIMI_ME]);
+    // five minutes on, the reading is no longer fresh, but the backoff still stands
+    now += 5 * 60_000;
+    const again = await service.report();
+    expect(again.providers[0]!.problem).toBe("rate_limited");
+    expect(requests).toHaveLength(2);
+    // once the hour is over, the profile is asked again and names the account
+    now += HOUR;
+    replies.set(KIMI_ME, { body: { user_id: "u-1", nickname: "Kimi Fan" } });
+    const recovered = await service.report();
+    expect(recovered.providers).toMatchObject([{ id: "kimi", key: "kimi:u-1", account: "Kimi Fan", problem: null }]);
+    expect(recovered.providers[0]!.windows).toHaveLength(4);
+  });
+
+  it("keeps the account's identity and last numbers when the profile request fails transiently", async () => {
+    signInKimi();
+    replies.set(KIMI_USAGE, usageReply());
+    replies.set(KIMI_ME, { body: { user_id: "u-1", nickname: "Kimi Fan" } });
+    const service = new UsageService(context(), [kimiUsage]);
+    const first = await service.report();
+    expect(first.providers[0]).toMatchObject({ key: "kimi:u-1", account: "Kimi Fan", problem: null });
+    now += 6 * 60_000; // past FRESH_MS: the sign-in is read anew
+    replies.set(KIMI_ME, { status: 500 });
+    const degraded = await service.report();
+    expect(degraded.providers).toMatchObject([{ id: "kimi", key: "kimi:u-1", account: "Kimi Fan", problem: "failed" }]);
+    expect(degraded.providers[0]!.windows).toHaveLength(4);
+  });
+
+  it.each([401, 403, 408])("keeps the account's identity and last numbers when the profile request is refused with %i", async (status) => {
+    signInKimi();
+    replies.set(KIMI_USAGE, usageReply());
+    replies.set(KIMI_ME, { body: { user_id: "u-1", nickname: "Kimi Fan" } });
+    const service = new UsageService(context(), [kimiUsage]);
+    const first = await service.report();
+    expect(first.providers[0]).toMatchObject({ key: "kimi:u-1", account: "Kimi Fan", problem: null });
+    now += 6 * 60_000; // past FRESH_MS: the sign-in is read anew
+    replies.set(KIMI_ME, { status });
+    const degraded = await service.report();
+    // not "expired": /usages just answered, so the sign-in is fine
+    expect(degraded.providers).toMatchObject([{ id: "kimi", key: "kimi:u-1", account: "Kimi Fan", problem: "failed" }]);
+    expect(degraded.providers[0]!.windows).toHaveLength(4);
   });
 });

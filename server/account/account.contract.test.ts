@@ -248,6 +248,21 @@ test("through the relay only a member of this PC's own account names the account
   expect((await post(link, "/api/account/relay-account", { account: ACCOUNT })).status).toBe(204);
 });
 
+test("the status says how the account named for this PC was signed in to, and a naming that does not say keeps it", async () => {
+  const f = fixture();
+  const { link } = await member(f);
+  const provider = async () => ((await (await link.open("/api/account/status").response).json()) as { account_provider?: unknown }).account_provider;
+  expect(await provider()).toBeUndefined();
+  expect((await post(link, "/api/account/relay-account", { account: ACCOUNT, provider: "github" })).status).toBe(204);
+  expect(await provider()).toBe("github");
+  // an older Ovis names the account alone, and a value no Ovis sends is no word on it: the way said before stays
+  expect((await post(link, "/api/account/relay-account", { account: ACCOUNT })).status).toBe(204);
+  expect((await post(link, "/api/account/relay-account", { account: ACCOUNT, provider: "myspace" })).status).toBe(204);
+  expect(await provider()).toBe("github");
+  expect((await post(link, "/api/account/relay-account", { account: ACCOUNT, provider: "google" })).status).toBe(204);
+  expect(await provider()).toBe("google");
+});
+
 test("only a member enrolls this PC, and the PC applies an enrollment's removes before its adds, whatever the order sent", async () => {
   const f = fixture();
   const { key, link } = await member(f);
@@ -645,7 +660,7 @@ test("the PC selects the account feature for a client that offers it", async () 
   expect(welcome).toEqual([ACCOUNT_FEATURE]);
 });
 
-test("the PC collects its mailbox with a proof of its relay key and applies it: removals reach a PC that was off", async () => {
+test.each([false, true])("the PC proves and collects its mailbox removals, including from a service refusing approval details: %s", async legacy => {
   const f = fixture();
   const { key, link } = await member(f);
   const lost = await accountKey();
@@ -658,8 +673,22 @@ test("the PC collects its mailbox with a proof of its relay key and applies it: 
   for (const record of [await remove(stranger, key.spki), await remove(key, lost.spki)]) {
     await service.fetch(new Request("https://account.test/v1/records", { method: "POST", body: JSON.stringify({ server_ids: [identity.server_id], record }), headers: { authorization: `Bearer ${token}` } }));
   }
-  const mailbox = new AccountMailbox({ devices: f.app.context.services.devices, identity: () => identity, service: "https://account.test", fetch: service.fetch });
+  const devices = f.app.context.services.devices;
+  devices.setListedApproval(true);
+  const pages: boolean[] = [];
+  const mailbox = new AccountMailbox({ devices, identity: () => identity, service: "https://account.test", fetch: async req => {
+    if (new URL(req.url).pathname === "/v1/pc/mailbox") {
+      const details = (await req.clone().json()).with_approval_requests === true;
+      pages.push(details);
+      if (legacy && details) return Response.json({ error: { code: "unknown_field" } }, { status: 400 });
+    }
+    return service.fetch(req);
+  } });
   expect(await mailbox.pull()).toBe(1);
+  expect(pages).toEqual(legacy ? [true, false, false] : [true, true]);
+  await mailbox.pull();
+  expect(pages.at(-1)).toBe(!legacy);
+  if (legacy) expect(pages.filter(Boolean)).toHaveLength(1);
   expect(mailbox.error).toBeNull();
   expect(f.app.context.services.devices.hasKey(lost.spki)).toBe(false);
   expect(f.app.context.services.devices.hasKey(key.spki)).toBe(true);
@@ -1361,7 +1390,9 @@ test("a driving device hears of a device an account remove took, and of one revo
   expect(removed).toContain(`"device_id":"${accountDeviceId(SERVER_ID, gone.spki)}","label":"Mac app"`);
   expect(removed).toContain(`"by":{"device_id":"${device.id}","label":"Relay test"}`);
   f.app.context.services.devices.revoke(revoked.id);
-  expect(await events.until(`"device_id":"${revoked.id}"`)).toContain('"by":"pc"');
+  // the stream opened on the join of that device too, which nobody has seen yet: the removal is the one by the PC
+  const text = await events.until('"by":"pc"');
+  expect(text.slice(text.lastIndexOf('"type":"device-removed"'))).toContain(`"device_id":"${revoked.id}"`);
   await events.close();
 });
 

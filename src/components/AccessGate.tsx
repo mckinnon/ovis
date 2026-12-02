@@ -3,7 +3,7 @@ import "./AccessGate.css";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 
 import { ApiError, authenticate, pairDevice } from "../lib/api.ts";
-import { deviceLabel } from "../lib/phone.ts";
+import { thisDeviceLabel } from "../lib/phone.ts";
 import type { AccessRefusal } from "../../shared/protocol.ts";
 import { useT } from "../lib/i18n.ts";
 import { changePc, inNativeApp } from "../lib/nativeApp.ts";
@@ -45,7 +45,7 @@ function LockedGate({ ownWindow }: { ownWindow: boolean }) {
   return (
     <main className="access-gate-screen">
       <div className="access-gate" data-testid="strict-gate">
-        <img src="/icons/icon-192.png?v=sheep1" alt="" width="44" height="44" className="access-gate-mark" />
+        <img src="/icons/icon-192.png?v=mono1" alt="" width="44" height="44" className="access-gate-mark" />
         {ownWindow ? <StrictUnlockAsk /> : <p className="access-gate-copy">{t("This PC is in strict mode.")}</p>}
       </div>
     </main>
@@ -68,7 +68,7 @@ function PairingGate({ reason, initialCode, consumePairCode, pairingUnconfirmed,
     setSubmitting("code");
     setError(null);
     try {
-      await pairDevice(value, deviceLabel(navigator.userAgent, navigator.maxTouchPoints ?? 0));
+      await pairDevice(value, thisDeviceLabel());
       onPaired?.();
       onUnlocked();
     } catch (err) {
@@ -114,15 +114,18 @@ function PairingGate({ reason, initialCode, consumePairCode, pairingUnconfirmed,
   return (
     <main className="access-gate-screen">
       <div className="access-gate" data-testid="token-gate">
-        <img src="/icons/icon-192.png?v=sheep1" alt="" width="44" height="44" className="access-gate-mark" />
+        <img src="/icons/icon-192.png?v=mono1" alt="" width="44" height="44" className="access-gate-mark" />
         <h1 id="access-gate-title" className="access-gate-title">
           {t(reason === "token_required" ? "Unlock" : "Pair this device")}
         </h1>
+        {reason === "tailnet_blocked" && (
+          <p className="access-gate-refused" role="status">{t("This device was removed on the PC, so your Tailscale login no longer lets it in. Allow it on the PC's own screen, or pair it with a code.")}</p>
+        )}
         {reason === "other_user" && (
           <p className="access-gate-refused" role="status">{t("Tailscale says this device belongs to someone other than this PC's owner. The owner can still let it in with a pairing code.")}</p>
         )}
         <p className="access-gate-copy">
-          {t(reason === "token_required" ? "This server requires an access token or a pairing code." : "Pair this device with a code from the PC: Settings → Devices there, or the pair command in its terminal.")}
+          {t(reason === "token_required" ? "This server requires an access token or a pairing code." : "Pair this device with a code from the PC: Settings → PCs & devices there, or the pair command in its terminal.")}
         </p>
         <form aria-labelledby="access-gate-title" onSubmit={submitCode}>
           <label className="access-gate-label" htmlFor="access-gate-code">{t("Pairing code")}</label>

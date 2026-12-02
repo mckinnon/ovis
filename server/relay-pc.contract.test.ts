@@ -67,6 +67,8 @@ async function twoPcs(options: { direct?: { reachable: (dial: number, host: stri
   const started = await fetch(`${bBase}/api/relay/start`, { method: "POST", headers: { origin: bBase, "x-herdr-update": "1" } });
   expect(started.status).toBe(200);
   await bounded(synced.promise);
+  // direct connections are off until the PC's owner turns them on
+  if (options.direct) expect((await fetch(`${bBase}/api/relay/direct`, { method: "POST", headers: { origin: bBase, "x-herdr-update": "1", "content-type": "application/json" }, body: '{"on":true}' })).status).toBe(200);
   const offered = await fetch(`${bBase}/api/relay/offer`, { method: "POST", headers: { origin: bBase, "x-herdr-update": "1" } });
   expect(offered.status).toBe(200);
   const approvals = b.context.services.relay.approvals;
@@ -327,6 +329,7 @@ it("moves a relay PC's connection to its same-network address without dropping i
     return pc.route === "direct";
   });
   expect(moved.state).toBe("connected");
+  expect(moved.direct_via).toBe("lan");
   expect(seen.filter((state) => state !== "connected")).toEqual([]);
   expect(routedEarly).toEqual([]);
   expect((await fetch(`${a.base}/api/machines/${machine.id}/session`, { headers: { origin: a.base } })).status).toBe(200);
@@ -505,6 +508,7 @@ it("still signs in on a working Tailscale route after a check of its same-networ
   const { code: _code, ...signIn } = offer;
   const second = await open(signIn);
   expect(second.route).toBe("direct");
+  expect(second.directVia).toBe("tailscale");
   const endedBefore = lan.ended.filter((host) => host === LAN).length;
   network.now = "10.20.0.3";
   await until(() => lan.ended.filter((host) => host === LAN).length > endedBefore);

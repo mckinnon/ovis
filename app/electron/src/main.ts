@@ -1,24 +1,34 @@
 /** The core and its terminals keep running, as for every hc client. */
-import { app, autoUpdater as squirrel, BrowserWindow, ipcMain, Menu, nativeImage, Notification, powerMonitor, powerSaveBlocker, session, shell, Tray, type MenuItemConstructorOptions } from "electron";
-import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readFileSync, rmSync, watch, type FSWatcher, type WriteStream } from "node:fs";
+import { app, autoUpdater as squirrel, BrowserWindow, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, session, shell, Tray, type MenuItemConstructorOptions } from "electron";
+import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readFileSync, rmSync, watchFile, type WriteStream } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { spawn, type ChildProcess } from "node:child_process";
-import { choosePort, coreEnv, endLeftover, installCore, isFile, layout, openLog, processCommand, processStartSync, readSaved, serverEnv, startCore, startServer, stopServer, writeSaved, type RunningServer } from "./children.ts";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { readSaved } from "../../../shared/desktop-command-listener.ts";
+import { isFile, processStartSync } from "../../../shared/desktop-process.ts";
+import { choosePort, coreEnv, coreSession, endLeftover, installCore, layout, openLog, processCommand, serverEnv, startCore, startServer, stopServer, writeSaved, type RunningServer } from "./children.ts";
 import { accountServiceOf, startLoopbackSignIn, type LoopbackSignIn } from "./accountSignIn.ts";
 import { awakeLabel, DESKTOP_ACTIVITY_FILE, holdAwake, readAwakeSettings, readWorking, writeAwakeSettings, type AwakeSettings } from "./awake.ts";
-import { checkForUpdates, debInstallCommand, downloadsUpdate, nextOffer, NO_OFFER, readUpdateNotices, stillHeld, UPDATE_CHECK_INTERVAL_MS, updateChannel, updateNotice, updatePlan, writeUpdateNotices, type HeldUpdate, type UpdateNotices, type UpdateOffer, type UpdaterEvent } from "./updates.ts";
+import { appUpdateState, checkFeeds, checkForUpdates, debInstallCommand, downloadsUpdate, nextOffer, NO_OFFER, readUpdateNotices, stillHeld, UPDATE_CHECK_INTERVAL_MS, updateChannel, updateNotice, updatePlan, writeUpdateNotices, type AppCheck, type AppUpdateState, type CheckOutcome, type FeedSource, type HeldUpdate, type UpdateNotices, type UpdateOffer, type UpdaterEvent } from "./updates.ts";
 import { extractedAppDir, othersRunFrom } from "./appimage.ts";
 import { desktopLocale, desktopText } from "./text.ts";
+import { desktopIconPath, desktopIconTone, isTemplateTrayIcon, latestRefresh, parseWindowsSystemLightTheme, trayIconSize, type DesktopIconTone } from "./desktopIcon.ts";
 import { hideWindow } from "./windowClose.ts";
+import { desktopRelays, onPcPage, widenedHeaders } from "./relayPages.ts";
 import { argvLinkQuery, LINK_SCHEME, openLinkQuery, tellsLink } from "./openLink.ts";
 import { openOutside } from "./openOutside.ts";
-import { findBrowsers, readLinkBrowser, webAddress, writeLinkBrowser, type FoundBrowsers, type LinkBrowser } from "./browsers.ts";
+import { choosableLinkBrowser, findBrowsers, linkBrowserChoices, linkBrowserFor, readLinkBrowser, webAddress, writeLinkBrowser, type FoundBrowsers, type LinkBrowser } from "./browsers.ts";
 import { BrowserTabs, type BrowserBounds } from "./browserTabs.ts";
-import { debuggingSwitch, ownAddresses, readBrowserState } from "./browserState.ts";
-import { networkInterfaces } from "node:os";
-import { BrowserBroker, brokerPath } from "./browserBroker.ts";
-import { BROWSER_TOKENS_DIR } from "../../../shared/browser-broker.ts";
+import { debuggingSwitch, readBrowserState, serverFrame, serverRequest } from "./browserState.ts";
+import { homedir, networkInterfaces } from "node:os";
+import { commandState, installCommand, READ_TERMINAL_PATH, SHELL_PATH_SCRIPT, shellPath, writeLauncher, type CommandHost } from "./terminalCommand.ts";
+import { BrowserCdpDoor, doorPath } from "./browserCdp.ts";
+import { grantedPanes } from "../../../shared/browser-cdp-door.ts";
+import { readStagingProfile } from "./stagingProfile.ts";
+import { BROWSER_TOKENS_DIR } from "../../../shared/browser-tools.ts";
+import { BUILT_IN_LINK_BROWSER, ownAddresses } from "../../../shared/browser-policy.ts";
+import { isForwardLoopbackHost, WINDOW_SECRET_HEADER } from "../../../shared/machines.ts";
 
 type StepState = "pending" | "ok" | "failed";
 export interface Status {
@@ -35,6 +45,15 @@ export interface UpdateLine {
 }
 
 const resources = app.isPackaged ? join(process.resourcesPath, "ovis") : process.env["OVIS_DESKTOP_STAGE"] || join(app.getAppPath(), "stage");
+const staging = app.isPackaged && process.platform === "darwin" ? readStagingProfile({ resources, env: process.env }) : null;
+if (staging) {
+  Object.assign(process.env, staging.env);
+  if (!app.commandLine.hasSwitch("user-data-dir")) {
+    mkdirSync(staging.userData, { recursive: true, mode: 0o700 });
+    app.setPath("userData", staging.userData);
+    app.setPath("sessionData", staging.userData);
+  }
+}
 const programs = layout(resources);
 const versions = (() => {
   try { return JSON.parse(readFileSync(join(resources, "versions.json"), "utf8")) as { hc: string; bun: string }; } catch { return null; }
@@ -46,7 +65,32 @@ const stateDir = process.env["OVIS_STATE_DIR"] || join(app.getPath("userData"), 
 const connectPage = join(app.getAppPath(), "renderer", "connect.html");
 const connectPageUrl = pathToFileURL(connectPage).href;
 const preload = join(app.getAppPath(), "out", "preload.js");
-const iconPath = app.isPackaged ? join(process.resourcesPath, "icon.png") : join(app.getAppPath(), "..", "assets", "icon-only.png");
+let iconTone: DesktopIconTone = process.platform === "darwin" ? "dark" : "light";
+
+function currentIconPath(tone: DesktopIconTone = iconTone): string {
+  return desktopIconPath({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, appPath: app.getAppPath(), tone });
+}
+
+function trayIconImage(tone: DesktopIconTone = iconTone): Electron.NativeImage {
+  const size = trayIconSize(process.platform);
+  const image = nativeImage.createFromPath(currentIconPath(tone)).resize({ width: size, height: size });
+  if (isTemplateTrayIcon(process.platform)) image.setTemplateImage(true);
+  return image;
+}
+
+async function readWindowsSystemLightTheme(): Promise<boolean | null> {
+  if (process.platform !== "win32") return null;
+  const { code, out } = await programOutput("reg.exe", ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "SystemUsesLightTheme"], 3_000);
+  return code === 0 ? parseWindowsSystemLightTheme(out) : null;
+}
+
+const refreshDesktopIcon = latestRefresh(readWindowsSystemLightTheme, (systemLightTheme) => {
+  const next = desktopIconTone({ platform: process.platform, systemLightTheme, shouldUseDarkColors: nativeTheme.shouldUseDarkColors });
+  if (next === iconTone) return;
+  iconTone = next;
+  tray?.setImage(trayIconImage(next));
+  if (process.platform !== "darwin") window?.setIcon(nativeImage.createFromPath(currentIconPath(next)));
+});
 
 let window: BrowserWindow | null = null;
 let cancelHide: (() => void) | null = null;
@@ -59,6 +103,9 @@ let stopped = false;
 let offer: UpdateOffer = NO_OFFER;
 let installOffer: (() => void) | null = null;
 let installWaiters: (() => void)[] = [];
+/** the app's own check (Settings → About), and the check itself once updates are on */
+let appCheck: AppCheck = { is: "idle" };
+let checkNow: (() => Promise<void>) | null = null;
 const noticesPath = join(app.getPath("userData"), "update-notice.json");
 let notices = readUpdateNotices(noticesPath);
 /** held so its click still arrives: a notification nothing holds is collected, and its click with it */
@@ -70,7 +117,9 @@ let awake = readAwakeSettings(awakePath);
 let awakeBlocker: number | null = null;
 let awakeWorking = 0;
 const linkBrowserPath = join(app.getPath("userData"), "link-browser.json");
-let linkBrowser = readLinkBrowser(linkBrowserPath);
+let savedLinkBrowser = readLinkBrowser(linkBrowserPath);
+/** the browser web links open in now: turning the built-in browser on makes it that browser until Settings chooses another */
+const linkBrowser = () => linkBrowserFor(savedLinkBrowser, browser !== null);
 let browsersFound: Promise<FoundBrowsers> | null = null;
 let text = desktopText("en");
 /** the pane an `ovis://open` link names (openLink.ts), as its query: told to the server's page once it shows */
@@ -78,17 +127,64 @@ let pendingLink: string | null = null;
 /** the built-in browser while its setting is on (browserTabs.ts), and the port of the server it keeps out */
 let browser: BrowserTabs | null = null;
 let browserPort: number | null = null;
-let stateWatch: FSWatcher | null = null;
-/** the agents' way into it (browserBroker.ts), open only while it is on; none where there is no local-only socket (Windows) */
-const brokerSocket = brokerPath(app.getPath("userData"), process.platform);
-const broker = brokerSocket === null ? null : new BrowserBroker(() => browser, join(stateDir, BROWSER_TOKENS_DIR), brokerSocket);
+/** whether the server's page can show a built-in browser tab now (a wide window, not in a mode): it says so on each change */
+let tabsShowable = false;
+let stateWatched = false;
+/** the agents' way into it (browserCdp.ts), open only while it is on; none on Windows yet */
+const cdpFile = doorPath(app.getPath("userData"), process.platform);
+const cdpDoor = cdpFile === null ? null : new BrowserCdpDoor(() => browser, join(stateDir, BROWSER_TOKENS_DIR), cdpFile);
+const openDoor = (): void => {
+  cdpDoor?.start().catch((error: unknown) => console.error(`The built-in browser's agent endpoint did not open: ${message(error)}`));
+};
 
 const accountService = accountServiceOf(process.env);
+/** made for this launch: the server is told it (serverEnv) and this app's own windows send it (markOwnWindow) */
+const windowSecret = randomBytes(32).toString("base64url");
+/** the `ovis` command (terminalCommand.ts): written on each start, linked onto the PATH from Settings → About */
+const commandDir = join(app.getPath("userData"), "cli");
+let commandLauncher: string | null = null;
 
 const accountProviders = (process.env["OVIS_ACCOUNT_PROVIDERS"] ?? "").split(",").map((name) => name.trim()).filter((name) => name === "github" || name === "google" || name === "apple");
 
 function serverOrigin(): string | null {
   return server ? new URL(server.url).origin : null;
+}
+
+function writeCommand(): void {
+  if (!isFile(programs.serverBinary)) return;
+  try {
+    commandLauncher = writeLauncher(commandDir, process.platform, {
+      serverBinary: programs.serverBinary,
+      desktopJson: savedPath,
+      stateDir,
+      configDir: join(app.getPath("userData"), "cli-settings"),
+      coreSession: coreSession(process.env),
+      accountService: process.env["OVIS_ACCOUNT_SERVICE_URL"]?.trim() || null,
+    });
+  } catch (error) {
+    console.error(`Writing the ovis command in ${commandDir} failed: ${message(error)}`);
+  }
+}
+
+function programOutput(program: string, args: readonly string[], timeoutMs: number, env: Record<string, string> = {}): Promise<{ code: number | null; out: string }> {
+  return new Promise((resolve) => {
+    execFile(program, args, { env: { ...process.env, ...env }, timeout: timeoutMs, windowsHide: true }, (error, stdout) => {
+      resolve({ code: error === null ? 0 : typeof error.code === "number" ? error.code : null, out: String(stdout) });
+    });
+  });
+}
+
+async function terminalPath(): Promise<string> {
+  if (process.platform === "win32") {
+    const { code, out } = await programOutput("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", READ_TERMINAL_PATH], 15_000);
+    return code === 0 ? out : process.env["PATH"] ?? "";
+  }
+  const { out } = await programOutput(process.env["SHELL"] || "/bin/sh", ["-ilc", SHELL_PATH_SCRIPT], 5_000);
+  return shellPath(out) ?? process.env["PATH"] ?? "";
+}
+
+function commandHost(launcher: string): CommandHost {
+  return { platform: process.platform, home: homedir(), shell: process.env["SHELL"] || "/bin/zsh", launcher, isFile, terminalPath, run: async (program, args, env) => (await programOutput(program, args, 60_000, env)).code };
 }
 
 function ours(url: string): boolean {
@@ -100,7 +196,7 @@ function ours(url: string): boolean {
  * own address, in an opaque origin.
  */
 function serverPage(frame: Electron.WebFrameMain | null | undefined): boolean {
-  return frame != null && frame.parent === null && frame.origin === serverOrigin() && ours(frame.url);
+  return serverFrame(frame, serverOrigin());
 }
 
 function setStatus(next: Partial<Status>): void {
@@ -122,29 +218,35 @@ function updateBrowser(): void {
   const state = readBrowserState(stateDir, browserPort, debuggingSwitch((name) => app.commandLine.hasSwitch(name)));
   const was = browser !== null;
   if (!state.enabled) {
-    if (browser) broker?.stop();
+    if (browser) cdpDoor?.stop();
     browser?.closeAll();
     browser = null;
   } else if (browser) {
     browser.setPolicy(state.policy);
-    // a quit that did not happen (a refused update) stopped the socket: it listens again once that quit is over (start
+    // a quit that did not happen (a refused update) closed the endpoint: it listens again once that quit is over (start
     // is a no-op while it listens); never while the app is on its way out
-    if (!quitting) broker?.start().catch((error: unknown) => console.error(`The built-in browser's agent socket did not open: ${message(error)}`));
+    if (!quitting) openDoor();
   } else {
     browser = new BrowserTabs(() => window, state.policy, join(app.getPath("userData"), "browser-downloads"), tellBrowser, () => ownAddresses(networkInterfaces()));
-    broker?.start().catch((error: unknown) => console.error(`The built-in browser's agent socket did not open: ${message(error)}`));
+    openDoor();
   }
   if (was !== (browser !== null)) tellBrowser();
 }
 
+/** how often the files the built-in browser follows are looked at again */
+const STATE_POLL_MS = 1000;
+
+/**
+ * Each document is saved as a temporary file renamed over it (server/state-document.ts), which a folder watch on macOS
+ * did not report for a minute and more: the two files are looked at by their own stat instead, which sees the rename.
+ */
 function watchState(): void {
-  if (stateWatch) return;
-  try {
-    stateWatch = watch(stateDir, (_event, name) => {
-      if (name === null || name === "preferences.json" || name === "address-pcs.json") updateBrowser();
+  if (stateWatched) return;
+  stateWatched = true;
+  for (const file of ["preferences.json", "address-pcs.json"]) {
+    watchFile(join(stateDir, file), { interval: STATE_POLL_MS }, (now, before) => {
+      if (now.mtimeMs !== before.mtimeMs || now.ino !== before.ino) updateBrowser();
     });
-  } catch (error) {
-    console.error(`Watching ${stateDir} failed: ${message(error)}`);
   }
 }
 
@@ -227,9 +329,10 @@ async function launch(): Promise<void> {
     if (quitting) return;
     try {
       // recorded as soon as it runs, so a crash of the app before it listens still leaves its pid behind
-      const running = await startServer(programs, serverEnv(process.env, { hc, stateDir, port }), log, 60_000, (child) => {
+      const running = await startServer(programs, { ...serverEnv(process.env, { hc, stateDir, port, windowSecret, ...(cdpFile === null ? {} : { browserDoor: cdpFile }), ...(commandLauncher === null ? {} : { commandDir }) }), OVIS_DESKTOP_COMMAND_RECORD: savedPath }, log, 60_000, (child) => {
         spawning = child;
-        writeSaved(savedPath, { port, server: { pid: child.pid!, bun: programs.serverBinary, started: processStartSync(child.pid!) } });
+        if (child.pid === undefined) return;
+        writeSaved(savedPath, { port, server: { pid: child.pid, bun: programs.serverBinary, started: processStartSync(child.pid), ready: false } });
       });
       spawning = null;
       if (quitting) {
@@ -238,6 +341,10 @@ async function launch(): Promise<void> {
         return;
       }
       server = running;
+      const listeningRecord = readSaved(savedPath).server;
+      if (listeningRecord !== null && listeningRecord.pid === running.child.pid) {
+        writeSaved(savedPath, { port, server: { ...listeningRecord, ready: true } });
+      }
       browserPort = port;
       watchState();
       updateBrowser();
@@ -273,7 +380,7 @@ async function waitUntilEnded(pid: number, timeoutMs: number): Promise<void> {
 
 async function stopForQuit(): Promise<void> {
   quitting = true;
-  broker?.stop(true);
+  cdpDoor?.stop(true);
   spawning?.kill("SIGTERM");
   await busy;
   const running = server;
@@ -285,6 +392,9 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** the address the window's page is on its way to, until it commits or fails: a close meanwhile leaves a PC's page too */
+let loadingTo: string | null = null;
+
 function createWindow(): void {
   window = new BrowserWindow({
     width: 1280,
@@ -295,20 +405,34 @@ function createWindow(): void {
     backgroundColor: "#12100e",
     autoHideMenuBar: true,
     show: false,
-    ...(process.platform === "linux" ? { icon: iconPath } : {}),
+    ...(process.platform !== "darwin" ? { icon: currentIconPath() } : {}),
     webPreferences: { preload, contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
+  keepMenuBarHidden(window);
   window.once("ready-to-show", () => window?.show());
   window.on("close", (event) => {
     if (quitting) return;
     event.preventDefault();
     cancelHide?.();
     cancelHide = window ? hideWindow(window, process.platform) : null;
+    // another PC of the account is reached only while the window is open: its page goes, and its relay session with it,
+    // also one still loading (a PC chosen just before the close), whose load the app's own page replaces
+    const pcPage = (url: string | null): boolean => url !== null && onPcPage(url, serverOrigin());
+    if (server && window && (pcPage(window.webContents.getURL()) || pcPage(loadingTo))) void window.loadURL(server.url).catch((error: unknown) => console.error(`Opening ${server?.url} failed: ${message(error)}`));
   });
   window.on("closed", () => { window = null; cancelHide = null; });
   guard(window.webContents);
   window.webContents.on("did-finish-load", () => tellLink(true));
-  window.webContents.on("did-start-navigation", (details) => { if (details.isMainFrame && !details.isSameDocument) browser?.hide(); });
+  window.webContents.on("did-start-navigation", (details) => {
+    if (details.isMainFrame && !details.isSameDocument) {
+      loadingTo = details.url;
+      tabsShowable = false;
+      browser?.hide();
+      browser?.releaseHolds();
+    }
+  });
+  window.webContents.on("did-navigate", () => { loadingTo = null; });
+  window.webContents.on("did-fail-load", (_event, _code, _description, _url, isMainFrame) => { if (isMainFrame) loadingTo = null; });
   void window.loadFile(connectPage);
 }
 
@@ -325,13 +449,25 @@ function guard(contents: Electron.WebContents, blank?: BrowserWindow): void {
     openOutside(url);
     return { action: "deny" };
   });
-  contents.on("did-create-window", (child, { url }) => guard(child.webContents, url === "about:blank" ? child : undefined));
+  contents.on("did-create-window", (child, { url }) => {
+    keepMenuBarHidden(child);
+    guard(child.webContents, url === "about:blank" ? child : undefined);
+  });
   contents.on("will-navigate", (event, url) => {
     if (ours(url) || url === connectPageUrl) return;
     event.preventDefault();
     openOutside(url);
     blank?.close();
   });
+}
+
+/**
+ * Linux and Windows: the window starts with its menu bar hidden (autoHideMenuBar), and a lone Alt
+ * would then show it and give it the keys that follow, which a terminal's Alt chords need. Its
+ * items keep their shortcuts, and Open in Browser and Quit are in the tray.
+ */
+function keepMenuBarHidden(win: BrowserWindow): void {
+  win.setAutoHideMenuBar(false);
 }
 
 /** the browsers as last found, or found now: Settings finds them again each time it lists them */
@@ -346,8 +482,9 @@ function browsers(again = false): Promise<FoundBrowsers> {
  */
 async function openWebLink(url: string): Promise<void> {
   const address = webAddress(url);
-  const chosen = linkBrowser;
+  const chosen = linkBrowser();
   if (address === null || chosen === null) return openOutside(url);
+  if (chosen === BUILT_IN_LINK_BROWSER) return openInBuiltIn(address);
   const browser = (await browsers()).browsers.find((found) => found.id === chosen);
   if (browser === undefined) return openInstead(null, address);
   const [program, ...args] = browser.command(address);
@@ -369,9 +506,35 @@ async function openWebLink(url: string): Promise<void> {
   }
 }
 
+/**
+ * A web link in a tab of the person's own in the built-in browser, which the page then shows beside the pane. When
+ * the page cannot show a tab now (a narrow window, a mode), the browser was turned off since, or its policy refuses
+ * the address (an Ovis server) or the page does not load, the system browser opens it, so a click never opens a tab
+ * nobody sees or an empty one.
+ */
+async function openInBuiltIn(address: string): Promise<void> {
+  if (await showBuiltInLink(address)) return;
+  openOutside(address);
+  updateLog("The built-in browser could not show a link: the system browser opened it.");
+}
+
+async function showBuiltInLink(address: string, stillAllowed = () => true): Promise<boolean> {
+  const contents = window?.webContents;
+  const tabs = browser;
+  if (!contents || !tabs || !tabsShowable || !serverPage(contents.mainFrame) || !stillAllowed()) return false;
+  const id = await tabs.openLoaded(address, "mine");
+  // the page may have stopped being able to show it (a narrower window, a lock) while it loaded
+  if (id === null || contents.isDestroyed() || browser !== tabs || !stillAllowed() || !tabsShowable || !serverPage(contents.mainFrame)) {
+    if (id !== null) tabs.close(id);
+    return false;
+  }
+  contents.send("ovis:tabs-opened", id);
+  return true;
+}
+
 function openInstead(browser: LinkBrowser | null, address: string): void {
   openOutside(address);
-  updateLog(`The browser chosen for links (${browser?.name ?? linkBrowser}) could not open a link: the system browser opened it.`);
+  updateLog(`The browser chosen for links (${browser?.name ?? linkBrowser()}) could not open a link: the system browser opened it.`);
   if (!Notification.isSupported()) return;
   new Notification({ title: text("The link opened in the system browser"), body: browser ? text("{name} could not open it.", { name: browser.name }) : text("The browser chosen for links is no longer on this computer."), silent: true }).show();
 }
@@ -423,8 +586,7 @@ function rebuildTrayMenu(): void {
 }
 
 function createTray(): void {
-  const image = nativeImage.createFromPath(iconPath).resize({ width: process.platform === "darwin" ? 18 : 24 });
-  tray = new Tray(image);
+  tray = new Tray(trayIconImage());
   tray.setToolTip("Ovis");
   tray.on("click", showWindow);
   rebuildTrayMenu();
@@ -449,6 +611,29 @@ function createMenu(): void {
     ? [{ role: "appMenu" }, { label: text("File"), submenu: [openInBrowser, { type: "separator" }, { role: "close" }] }, { role: "editMenu" }, view, { role: "windowMenu" }]
     : [{ label: text("File"), submenu: [openInBrowser, { type: "separator" }, { label: text("Quit"), accelerator: "CmdOrCtrl+Q", click: () => app.quit() }] }, { role: "editMenu" }, view];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+/** The server's pages in this window may reach Ovis's relays, for the account's other PCs (relayPages.ts). */
+function admitRelays(): void {
+  const relays = desktopRelays(process.env);
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    if (!ours(details.url) || details.responseHeaders === undefined) { callback({}); return; }
+    callback({ responseHeaders: widenedHeaders(details.responseHeaders, relays) });
+  });
+}
+
+/**
+ * The server's own pages in this app's windows send the launch's secret with each request and socket to that server, so
+ * it can tell them from any other program on this PC that reaches its loopback address: only they may open, sign for
+ * and drive the account PCs the window opened (docs/account.md "The desktop app"). Never to another address, and never
+ * from a file the server shows at its address (an opaque origin).
+ */
+function markOwnWindow(): void {
+  session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
+    // the page's /ws too: without the header its live roster would leave the PCs the window opened out
+    if (!serverRequest(details.url, serverOrigin()) || !serverPage(details.frame)) { callback({}); return; }
+    callback({ requestHeaders: { ...details.requestHeaders, [WINDOW_SECRET_HEADER]: windowSecret } });
+  });
 }
 
 function allowPermissions(): void {
@@ -488,12 +673,30 @@ function sendUpdateLine(): void {
   window?.webContents.send("ovis:update", updateLine());
 }
 
+/** an update whose file is gone is not offered here either (heldUpdate), checked each time this is told */
+function appUpdate(): AppUpdateState {
+  heldUpdate();
+  return appUpdateState(app.getVersion(), checkNow !== null, appCheck, offer);
+}
+
+/** to the server's own page alone, as About is drawn only there (tellBrowser) */
+function sendAppUpdate(): void {
+  const contents = window?.webContents;
+  if (contents && serverPage(contents.mainFrame)) contents.send("ovis:update-state", appUpdate());
+}
+
+function setAppCheck(next: AppCheck): void {
+  appCheck = next;
+  sendAppUpdate();
+}
+
 function heldUpdate(): HeldUpdate | null {
   if (offer.ready !== null && stillHeld(offer.ready, existsSync) === null) {
     updateLog(`The downloaded update ${offer.ready.version} is gone from the updater's folder: no longer offered until it is downloaded again.`);
     offer = { ...offer, ready: null };
     rebuildTrayMenu();
     sendUpdateLine();
+    sendAppUpdate();
   }
   return offer.ready;
 }
@@ -518,7 +721,7 @@ function announceUpdate(): void {
     body: text("Restart to update."),
     silent: true,
     // a Linux desktop draws the app's own icon only for an installed package
-    ...(process.platform === "linux" ? { icon: nativeImage.createFromPath(iconPath).resize({ width: 128 }) } : {}),
+    ...(process.platform === "linux" ? { icon: nativeImage.createFromPath(currentIconPath()).resize({ width: 128 }) } : {}),
   });
   updateNotification?.close();
   updateNotification = notification;
@@ -569,7 +772,8 @@ async function startUpdates(): Promise<void> {
     try { accessSync(folder, constants.W_OK | constants.X_OK); return true; } catch { return false; }
   };
   const plan = updatePlan({ packaged: app.isPackaged, env: process.env, platform: process.platform, builtWithFeed: existsSync(join(process.resourcesPath, "app-update.yml")),
-    channel: updateChannel(process.env, stateDir), linuxPackage, execPath: process.execPath, writable });
+    // a staging (preview) build reads only the preview feed it was built with: the beta channel would swap in the public beta feed
+    channel: staging ? "stable" : updateChannel(process.env, stateDir), linuxPackage, execPath: process.execPath, writable });
   if (!plan.enabled) {
     updateLog(`Updates are off: ${plan.reason}.`);
     return;
@@ -596,11 +800,15 @@ async function startUpdates(): Promise<void> {
     }
   }
   const autoUpdater = plan.installer === "deb" ? new OvisDebUpdater() : plan.installer === "appimage" ? new updater.AppImageUpdater() : updater.autoUpdater;
-  if (plan.feed) autoUpdater.setFeedURL({ provider: "generic", url: plan.feed });
-  // beta-mac.yml and beta-linux.yml on beta, latest-*.yml otherwise; setting a channel allows downgrades, which stay off
-  autoUpdater.channel = plan.channel === "beta" ? "beta" : "latest";
-  autoUpdater.allowPrerelease = plan.channel === "beta";
-  autoUpdater.allowDowngrade = false;
+  const feeds = checkFeeds(plan);
+  const readFrom = (source: FeedSource) => {
+    if (source.feed) autoUpdater.setFeedURL({ provider: "generic", url: source.feed });
+    // beta-mac.yml and beta-linux.yml on beta, latest-*.yml otherwise; setting a channel allows downgrades, which stay off
+    autoUpdater.channel = source.channel;
+    autoUpdater.allowPrerelease = source.prerelease;
+    autoUpdater.allowDowngrade = false;
+  };
+  readFrom(feeds[0]!);
   autoUpdater.autoDownload = false;
   updateLog(`Updates: ${plan.channel} channel.`);
   // a .deb installs behind a password prompt: only when asked for (the tray's or a line's Restart to Update), never on a plain quit
@@ -609,6 +817,7 @@ async function startUpdates(): Promise<void> {
   const told = (event: UpdaterEvent) => {
     const before = offer.ready;
     offer = nextOffer(offer, event, process.platform);
+    sendAppUpdate();
     if (offer.ready === before) return;
     rebuildTrayMenu();
     announceUpdate();
@@ -616,6 +825,7 @@ async function startUpdates(): Promise<void> {
   autoUpdater.on("error", (error) => {
     failed = true;
     updateLog(`Update failed: ${message(error)}`);
+    appCheck = { is: "failed", error: message(error) };
     told({ is: "error" });
     // a download that failed emptied the updater's folder, the update held until now with it
     heldUpdate();
@@ -637,13 +847,35 @@ async function startUpdates(): Promise<void> {
       told({ is: "staged" });
     });
   }
-  const check = () => {
+  autoUpdater.on("download-progress", (progress) => {
+    if (appCheck.is === "downloading") setAppCheck({ ...appCheck, percent: Math.floor(progress.percent) });
+  });
+  // one check at a time: the hourly one and About's button join a check under way
+  let checking: Promise<void> | null = null;
+  const check = (): Promise<void> => {
     // not once the app is on its way out: a download that fails then empties the folder the install reads
-    if (quitting) return;
-    void checkForUpdates(autoUpdater, updateLog, (version) => !quitting && downloadsUpdate({ found: version, held: offer.staging ?? heldUpdate(), failed, exists: existsSync }));
+    if (quitting) return Promise.resolve();
+    checking ??= (async () => {
+      setAppCheck({ is: "checking" });
+      let outcome: CheckOutcome = { is: "latest" };
+      // the next feed only when this one has nothing newer (updates.ts checkFeeds)
+      for (const source of feeds) {
+        if (feeds.length > 1) readFrom(source);
+        outcome = await checkForUpdates(autoUpdater, updateLog, (version) => {
+          const wanted = !quitting && downloadsUpdate({ found: version, held: offer.staging ?? heldUpdate(), failed, exists: existsSync });
+          if (wanted) setAppCheck({ is: "downloading", version, percent: null });
+          return wanted;
+        });
+        if (outcome.is !== "latest") break;
+      }
+      // a downloaded or held update is the offer's to show (updates.ts appUpdateState)
+      setAppCheck(outcome.is === "failed" ? { is: "failed", error: outcome.error } : outcome.is === "latest" ? { is: "latest" } : { is: "idle" });
+    })().finally(() => { checking = null; });
+    return checking;
   };
-  check();
-  setInterval(check, UPDATE_CHECK_INTERVAL_MS);
+  checkNow = check;
+  void check();
+  setInterval(() => void check(), UPDATE_CHECK_INTERVAL_MS);
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -679,6 +911,12 @@ if (!app.requestSingleInstanceLock()) {
     // cancelled, with Ovis running on (or a .deb installed, a moment before it quits)
     return quitting ? new Promise<void>((answer) => { installWaiters.push(answer); }) : undefined;
   });
+  // Settings → About: the app's version and its own check, which the button there starts now
+  // only the server's own page by its frame's origin: the server also shows a file's HTML at its own address
+  ipcMain.handle("ovis:update-state", (event) => serverPage(event.senderFrame) ? appUpdate() : null);
+  ipcMain.handle("ovis:update-check", (event) => {
+    if (serverPage(event.senderFrame)) void checkNow?.();
+  });
   ipcMain.on("ovis:update-close", (event, version: unknown) => {
     if (!ownPage(event.senderFrame?.url) || !offer.ready || version !== offer.ready.version) return;
     saveNotices({ ...notices, closed: offer.ready.version });
@@ -708,16 +946,34 @@ if (!app.requestSingleInstanceLock()) {
   ipcMain.handle("ovis:browsers", async (event) => {
     if (!serverPage(event.senderFrame)) return null;
     const found = await browsers(true);
-    return { browsers: found.browsers.map(({ id, name }) => ({ id, name })), systemDefault: found.systemDefault, chosen: linkBrowser };
+    return { browsers: linkBrowserChoices(found.browsers, browser !== null), systemDefault: found.systemDefault, chosen: linkBrowser() };
   });
   ipcMain.handle("ovis:browser-choose", async (event, id: unknown) => {
     if (!serverPage(event.senderFrame)) throw new Error("Choosing a browser is not offered here");
-    if (id !== null && (typeof id !== "string" || !(await browsers()).browsers.some((browser) => browser.id === id))) throw new Error("That browser is not on this computer");
+    if (!choosableLinkBrowser(id, (await browsers()).browsers, browser !== null)) throw new Error("That browser is not on this computer");
     writeLinkBrowser(linkBrowserPath, id);
-    linkBrowser = id;
+    savedLinkBrowser = id;
   });
   ipcMain.on("ovis:browser-open", (event, url: unknown) => {
     if (serverPage(event.senderFrame) && typeof url === "string") void openWebLink(url);
+  });
+  // Only our own desktop window can forward a link, and only into the separate browser profile.
+  const canForward = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) => event.sender === window?.webContents
+    && serverPage(event.senderFrame) && linkBrowser() === BUILT_IN_LINK_BROWSER && browser !== null && tabsShowable;
+  ipcMain.on("ovis:browser-can-forward", (event) => { event.returnValue = canForward(event); });
+  ipcMain.handle("ovis:browser-open-forwarded", async (event, url: unknown) => {
+    if (!canForward(event) || typeof url !== "string") return false;
+    const address = webAddress(url);
+    if (address === null || !isForwardLoopbackHost(new URL(address).hostname)) return false;
+    // The setting or current page can change while either the SSH forward or the tab is loading.
+    // Never fall back to a browser that could attach the user's localhost cookies.
+    return showBuiltInLink(address, () => canForward(event));
+  });
+  // Settings → About → Terminal command (terminalCommand.ts): only the server's own page, and only once the launcher is written
+  ipcMain.handle("ovis:command", (event) => serverPage(event.senderFrame) && commandLauncher !== null ? commandState(commandHost(commandLauncher)) : null);
+  ipcMain.handle("ovis:command-install", (event) => {
+    if (!serverPage(event.senderFrame) || commandLauncher === null) throw new Error("Adding the ovis command is not offered here");
+    return installCommand(commandHost(commandLauncher));
   });
 
   // the built-in browser (browserTabs.ts): only the server's own page reaches it, and only while its setting is on.
@@ -726,6 +982,9 @@ if (!app.requestSingleInstanceLock()) {
   const tabId = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) ? value : null;
   const steered = (tabs: BrowserTabs, id: number | null) => id !== null && tabs.list().some((tab) => tab.id === id && (tab.profile === "mine" || tab.held));
   ipcMain.handle("ovis:tabs", (event) => browserFor(event) ? browserView() : null);
+  // which panes' agents were started with the built-in browser as their tool, and as which agent, so the page can tell
+  // the one that was not (the right panel) and Settings how many of an agent's running launches have it
+  ipcMain.handle("ovis:tabs-agent-panes", (event) => browserFor(event) && cdpDoor ? grantedPanes(join(stateDir, BROWSER_TOKENS_DIR)) : null);
   ipcMain.handle("ovis:tabs-open", (event, url: unknown) => typeof url === "string" ? browserFor(event)?.open(url, "mine") ?? null : null);
   ipcMain.on("ovis:tabs-show", (event, id: unknown, bounds: unknown) => {
     const box = bounds as Partial<BrowserBounds> | null;
@@ -734,6 +993,8 @@ if (!app.requestSingleInstanceLock()) {
     if (tabs && tab !== null && numbers) tabs.show(tab, box as BrowserBounds);
   });
   ipcMain.on("ovis:tabs-hide", (event) => browserFor(event)?.hide());
+  ipcMain.handle("ovis:tabs-freeze", (event, id: unknown) => browserFor(event)?.freeze(tabId(id)) ?? null);
+  ipcMain.on("ovis:tabs-showable", (event, showable: unknown) => { if (serverPage(event.senderFrame)) tabsShowable = showable === true; });
   ipcMain.handle("ovis:tabs-thumbnail", (event, id: unknown) => {
     const tab = tabId(id);
     return tab === null ? null : browserFor(event)?.thumbnail(tab) ?? null;
@@ -758,6 +1019,18 @@ if (!app.requestSingleInstanceLock()) {
   ipcMain.on("ovis:tabs-hold", (event, id: unknown, held: unknown) => {
     const tab = tabId(id);
     if (tab !== null && typeof held === "boolean") browserFor(event)?.hold(tab, held);
+  });
+  ipcMain.handle("ovis:tabs-pick", (event, id: unknown) => {
+    const tabs = browserFor(event), tab = tabId(id);
+    if (!tabs || tab === null || !steered(tabs, tab)) return null;
+    return tabs.pick(tab);
+  });
+  ipcMain.on("ovis:tabs-pick-cancel", (event, id: unknown) => {
+    const tabs = browserFor(event);
+    if (!tabs) return;
+    const tab = id === undefined ? undefined : tabId(id);
+    if (id !== undefined && tab === null) return;
+    tabs.cancelPick(tab ?? undefined);
   });
   app.on("before-quit", (event) => {
     if (stopped) return;
@@ -792,12 +1065,18 @@ if (!app.requestSingleInstanceLock()) {
       app.setAsDefaultProtocolClient(LINK_SCHEME, process.execPath, ["--"]);
     }
     pendingLink ??= argvLinkQuery(process.argv);
+    writeCommand();
     // found before the first link: on Windows that takes several registry reads
-    if (linkBrowser !== null) void browsers();
+    if (savedLinkBrowser) void browsers();
     allowPermissions();
+    admitRelays();
+    markOwnWindow();
+    iconTone = desktopIconTone({ platform: process.platform, systemLightTheme: null, shouldUseDarkColors: nativeTheme.shouldUseDarkColors });
     createMenu();
     createWindow();
     createTray();
+    void refreshDesktopIcon();
+    nativeTheme.on("updated", () => void refreshDesktopIcon());
     setInterval(updateAwake, 5_000);
     powerMonitor.on("on-ac", updateAwake);
     powerMonitor.on("on-battery", updateAwake);

@@ -4,6 +4,7 @@ import type { RemovalEvidence } from "./removal-evidence.ts";
 import type { RowDrop } from "./row-drop-evidence.ts";
 import type { Sayer } from "./join-hold.ts";
 import type { Readmission } from "./readmission.ts";
+import { isJsonObject } from "../http.ts";
 
 export type DropReason = "list" | "revoke_all" | "identity_reset" | "remove" | "block" | "revoke" | "expired" | "catching_up" | "promoted";
 
@@ -17,15 +18,21 @@ export interface AccountRowSource {
   blocked(): string | null;
   /** No `account-devices.json` on disk: no listed row is known here, which is not proof that none was. */
   missing(): boolean;
+  /** The account of the rows on disk, which can be the previous binding during a move. */
+  account?(): string | null;
   rows(): readonly AccountRow[];
   row(id: string): AccountRow | null;
   rename(id: string, label: string): AccountRow | null;
   rowsByKey(key: string): readonly AccountRow[];
+  /** Whether row `id` stands as admitted here, read only: not expired, and out of its hold only through the admission guard. */
+  standing(id: string): boolean;
   access(id: string): AccessAnswer;
   pruneDenied(evidence: RemovalEvidence, legacyRevoke?: "revoke_all"): void;
   removeRows(ids: readonly string[], reason: Exclude<DropReason, "list">, close?: (id: string) => void): void;
   /** An eligible "It's me" answers the notice, ending the hold if one remains. */
   itsMe(id: string, sayer: Sayer): boolean;
+  allowListed?(key: string, request: string, by: string | null): boolean;
+  renewListedApproval?(key: string, request: string): void;
   /** Authenticated use of the row on this PC (P9): a proved sign-in, or a request of its session. */
   seen(id: string): void;
   /** Called only after relay proof: scopes readmission to the refused sign-in's read. */
@@ -38,7 +45,7 @@ export type AccountRow = AccountJoinedRow;
 export type ListCommit = Pick<AccountSnapshot, "account" | "snapshot" | "version" | "devices" | "removed">;
 
 export interface JournalEntry extends Pick<SnapshotDevice, "provider" | "two_step"> {
-  readonly kind: "admit" | "drop" | "its_me";
+  readonly kind: "admit" | "drop" | "its_me" | "allow";
   readonly key: string;
   readonly row: string;
   readonly account: string | null;
@@ -49,9 +56,10 @@ export interface JournalEntry extends Pick<SnapshotDevice, "provider" | "two_ste
   readonly by?: string;
 }
 
-export type AccessAnswer = { readonly ok: true } | { readonly refused: "join_hold"; readonly seconds: number | null } | { readonly refused: "admission" | "not_listed" | "expired" | "catching_up" };
+export type AccessAnswer = { readonly ok: true } | { readonly refused: "approval"; readonly request: string } | { readonly refused: "join_hold"; readonly seconds: number | null } | { readonly refused: "admission" | "not_listed" | "expired" | "catching_up" };
 
 export interface AccountRowPorts {
+  requiresApproval?(): boolean;
   admitListedRows(write: () => readonly string[]): string[];
   checkFreshness?(): void;
   releaseOf?(id: string): string | null;
@@ -68,6 +76,11 @@ export interface AccountRowPorts {
   admits(key: string, account: string): boolean;
   /** Puts the admission's notice in the unseen set of every older row, on disk; throws when it could not. */
   publish(entry: JournalEntry & { readonly accountNo: number }): void;
+  /**
+   * The rows one whole read newly admitted, on disk: told once per read that admits any, never for a row read at a
+   * start, a republish or a sign-in.
+   */
+  admitted?(rows: readonly AccountRow[]): void;
   now(): number;
   /**
    * Numbers one admission on this PC and returns its origin (PcAccountState.admit in pc-binding.ts, P12, P22): its
@@ -95,6 +108,12 @@ export interface DevicesFile {
 
 export const CLEARED: DevicesFile = { account: null, snapshot: null, version: 1, devices: [] };
 
+export function parseAccountDevicesForIdentity(value: unknown, serverId: string) {
+  const foreign = isJsonObject(value) && value.server_id !== serverId;
+  // Still validate a foreign file: normal startup only clears a valid registry.
+  return { file: parseAccountDevicesFile(value), foreign };
+}
+
 export function loadAccountDevices(path: string, serverId: string): { file: DevicesFile; error: string | null; foreign?: true } {
   let value: unknown;
   try { value = JSON.parse(readFileSync(path, "utf8")); } catch (error) {
@@ -103,10 +122,10 @@ export function loadAccountDevices(path: string, serverId: string): { file: Devi
     return { file: CLEARED, error: `Cannot read ${path}: account-joined devices are refused until it is restored or fixed.` };
   }
   try {
-    const file = parseAccountDevicesFile(value);
+    const { file, foreign } = parseAccountDevicesForIdentity(value, serverId);
     // rows admitted under another relay identity name another PC: none of them is a row here
     return { file: { account: file.account, snapshot: file.snapshot, version: file.version, devices: [...file.devices] }, error: null,
-      ...(file.server_id !== serverId ? { foreign: true } : {}) };
+      ...(foreign ? { foreign: true } : {}) };
   } catch (error) {
     if (!(error instanceof AccountSnapshotError)) throw error;
     return { file: CLEARED, error: `${path} is not an account devices file (${error.message}): account-joined devices are refused until it is fixed.` };

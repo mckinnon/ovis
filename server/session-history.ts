@@ -1,5 +1,7 @@
 /**
- * Bounded by the #1147 rules: at most the first 64 KiB of non-Pi files is read. Pi alone uses the
+ * Bounded by the #1147 rules: at most the first 64 KiB of non-Pi files is read (Claude also reads the
+ * last 64 KiB and the byte before them when a transcript is larger, because Claude Code appends
+ * `customTitle`, `aiTitle` and `summary` near EOF). Pi alone uses the
  * asynchronous bounded streaming reader in pi-session-metadata.ts (its work/deadline policy
  * is documented there), to find late names and prompts without retaining history. At most 65536 directory
  * entries are walked per listing (taken or passed over) and at most 16384 lstats time the entries
@@ -28,6 +30,7 @@ import type { SessionHistoryAgent, SessionHistoryRow } from "../shared/protocol.
 import { agyUserText } from "./agy.ts";
 import { claudeProjectDir } from "./claude-store.ts";
 import { cmdSlug } from "./cmd.ts";
+import { codexIndexedNames, codexStoredLabels } from "./codex-session-labels.ts";
 import { grokSessionGroups } from "./grok-store.ts";
 import { directoryKey, interactiveCodexRollout, storedCwds, withoutVerbatimPrefix } from "./codex.ts";
 import { hermesHome } from "./hermes-home.ts";
@@ -38,11 +41,13 @@ import { defaultPiSessionReader, PI_CACHE_ENTRIES, PI_HEADER_DEADLINE_MS, PiMeta
 import type { PiLabel } from "./pi-session-label.ts";
 
 export const HEAD_BYTES = 64 * 1024;
+export const TAIL_BYTES = 64 * 1024;
 /**
  * A check is one session file's resolution with its stat (spent even when the resolution fails or
  * lands outside the store), or one resolution or stat of a store, a folder or a database.
  */
 export const MAX_STATS = 400;
+const CODEX_METADATA_STATS = 8;
 /** Bun's opendirSync still reads a whole folder from the kernel before any of it. */
 export const MAX_ENTRIES = 16384;
 export const MAX_WALK = 65536;
@@ -66,6 +71,8 @@ export interface SessionHistoryOptions {
   piReader?: PiSessionReader;
   /** Reads at most `max` bytes from the start of a checked non-Pi file (tests count bytes): descriptor only. */
   readHead?: (fd: number, max: number) => Buffer;
+  /** Reads at most `max` bytes from `offset` near the end of a checked file (tests count bytes): descriptor only. */
+  readTail?: (fd: number, offset: number, max: number) => Buffer;
   stat?: (path: string, bigint?: boolean) => Stats | BigIntStats;
   resolve?: (path: string) => string;
   lstat?: (path: string) => Stats;
@@ -172,6 +179,26 @@ function defaultReadHead(fd: number, max: number): Buffer {
   return buffer.subarray(0, length);
 }
 
+function defaultReadTail(fd: number, offset: number, max: number): Buffer {
+  const buffer = Buffer.alloc(max);
+  let total = 0;
+  while (total < max) {
+    const length = readSync(fd, buffer, total, max - total, offset + total);
+    if (length <= 0) break;
+    total += length;
+  }
+  return buffer.subarray(0, total);
+}
+
+/** The whole lines of a file's last `maxBytes`, read with the byte before them, which tells a line starting there from a cut one. */
+function tailLines(fd: number, size: number, maxBytes: number, read = defaultReadTail): string[] {
+  const offset = Math.max(0, size - maxBytes);
+  const boundary = offset > 0 ? 1 : 0;
+  const buffer = read(fd, offset - boundary, size - offset + boundary);
+  const lines = buffer.toString("utf8", boundary).split("\n");
+  return boundary === 0 || buffer[0] === 0x0a ? lines : lines.slice(1);
+}
+
 /**
  * The checked file, opened: O_NONBLOCK, so a FIFO put where a file was is not waited on; O_NOFOLLOW,
  * so a link put there since the check is not followed; and the file opened must be the one checked
@@ -218,9 +245,14 @@ class Budget {
     readonly fstatOf: (fd: number, bigint?: boolean) => Stats | BigIntStats = defaultFstat,
     private readonly opendirOf: (dir: string) => Dir = opendirSync,
     readonly onOpened: (path: string, immutable: boolean, db: Database) => void = () => {},
+    private readonly maxStats = MAX_STATS,
   ) {}
 
-  get exhausted(): boolean { return this.used >= MAX_STATS; }
+  get exhausted(): boolean { return this.used >= this.maxStats; }
+
+  withStatLimit(maxStats: number): Budget {
+    return new Budget(this.statOf, this.platform, this.resolveOf, this.lstatOf, this.fstatOf, this.opendirOf, this.onOpened, maxStats);
+  }
 
   stat(path: string): Stats | null {
     if (this.exhausted) return null;
@@ -291,7 +323,7 @@ class Budget {
     if (directoryKey(left) === directoryKey(right)) return true;
     // one Windows folder in two spellings needs no file IDs; the letter case still does (#587)
     if (this.platform === "win32" && windowsFolder(left) === windowsFolder(right)) return true;
-    if (this.platform !== "win32" || this.used + 2 > MAX_STATS) return false;
+    if (this.platform !== "win32" || this.used + 2 > this.maxStats) return false;
     this.used += 2;
     try {
       const a = this.statOf(left, true);
@@ -302,7 +334,12 @@ class Budget {
 }
 
 class Scan {
-  constructor(readonly root: string, readonly budget: Budget, private readonly reader: (fd: number, max: number) => Buffer) {}
+  constructor(
+    readonly root: string,
+    readonly budget: Budget,
+    private readonly reader: (fd: number, max: number) => Buffer,
+    private readonly tailReader: (fd: number, offset: number, max: number) => Buffer = defaultReadTail,
+  ) {}
 
   get exhausted(): boolean { return this.budget.exhausted; }
 
@@ -334,6 +371,22 @@ class Scan {
       try { return [record(JSON.parse(line))]; } catch { return []; }
     });
   }
+
+  tailRecords(file: Found): Json[] {
+    let lines: string[];
+    try {
+      const fd = openChecked(this.budget, file);
+      try {
+        // the open file's own size: it may have grown or been cut since its stat
+        const size = Number(this.budget.fstatOf(fd).size);
+        lines = size > HEAD_BYTES ? tailLines(fd, size, TAIL_BYTES, this.tailReader) : [];
+      } finally { closeSync(fd); }
+    } catch { return []; }
+    return lines.flatMap((line) => {
+      if (line.trim() === "") return [];
+      try { return [record(JSON.parse(line))]; } catch { return []; }
+    });
+  }
 }
 
 function storeRoot(budget: Budget, path: string): string | null {
@@ -341,9 +394,9 @@ function storeRoot(budget: Budget, path: string): string | null {
   return budget.resolve(path);
 }
 
-function scanOf(budget: Budget, path: string, read: SessionHistoryOptions["readHead"]): Scan | null {
+function scanOf(budget: Budget, path: string, read: SessionHistoryOptions["readHead"], readTail?: SessionHistoryOptions["readTail"]): Scan | null {
   const root = storeRoot(budget, path);
-  return root === null ? null : new Scan(root, budget, read ?? defaultReadHead);
+  return root === null ? null : new Scan(root, budget, read ?? defaultReadHead, readTail ?? defaultReadTail);
 }
 
 function newestEntries(budget: Budget, dirs: readonly string[], keep: (entry: Dirent) => boolean, lstats = 1, timeOf: (path: string) => number | null = (path) => budget.modified(path)): string[] {
@@ -526,13 +579,22 @@ function claudeRow(scan: Scan, file: Found, cwds: readonly string[]): Row | null
   if (!CLAUDE_SESSION.test(id)) return null;
   const records = scan.records(file);
   let seenCwd: string | null = null;
-  let title: string | null = null;
+  let customTitle: string | null = null;
+  let aiTitle: string | null = null;
+  let summary: string | null = null;
   let firstMessage: string | null = null;
   let startedAt: string | null = null;
+  const absorbTitle = (value: Json) => {
+    // a title record of another session (lines a resumed or forked session copied) names that one, as Claude Code reads it
+    if (str(value.sessionId) !== null && value.sessionId !== id) return;
+    customTitle = str(value.customTitle) ?? customTitle;
+    aiTitle = str(value.aiTitle) ?? aiTitle;
+    if (value.type === "summary") summary = str(value.summary) ?? summary;
+  };
   for (const value of records) {
     seenCwd ??= str(value.cwd);
     startedAt ??= iso(value.timestamp);
-    title = str(value.customTitle) ?? str(value.aiTitle) ?? (value.type === "summary" ? str(value.summary) : null) ?? title;
+    absorbTitle(value);
     if (firstMessage === null && value.type === "user" && value.isMeta !== true && value.isSidechain !== true) {
       const text = textOf(record(value.message).content);
       if (text !== null && !CLAUDE_NOT_PROMPT.test(text)) firstMessage = text;
@@ -540,12 +602,23 @@ function claudeRow(scan: Scan, file: Found, cwds: readonly string[]): Row | null
   }
   // the project folder's name is lossy (`a_b` and `a-b` share it): a recorded cwd decides
   if (seenCwd !== null && !cwdMatches(scan.budget, seenCwd, cwds)) return null;
+  // Claude Code appends customTitle, aiTitle, and summary near EOF, past HEAD_BYTES on longer sessions
+  if (file.size > HEAD_BYTES) {
+    const tail = scan.tailRecords(file);
+    // a head cut inside its first record holds no cwd: then the tail's decides, and with none the tail names nothing
+    if (seenCwd === null) {
+      for (const value of tail) seenCwd ??= str(value.cwd);
+      if (seenCwd !== null && !cwdMatches(scan.budget, seenCwd, cwds)) return null;
+    }
+    if (seenCwd !== null) for (const value of tail) absorbTitle(value);
+  }
+  const title = customTitle ?? aiTitle ?? summary;
   return row("claude", id, { title, firstMessage, startedAt, updatedAt: new Date(file.mtimeMs).toISOString() });
 }
 
-function claudeSessions(cwds: readonly string[], home: string, env: Record<string, string | undefined>, budget: Budget, read: SessionHistoryOptions["readHead"]): Row[] {
+function claudeSessions(cwds: readonly string[], home: string, env: Record<string, string | undefined>, budget: Budget, read: SessionHistoryOptions["readHead"], readTail: SessionHistoryOptions["readTail"]): Row[] {
   const projects = join(env["CLAUDE_CONFIG_DIR"] || join(home, ".claude"), "projects");
-  const scan = scanOf(budget, projects, read);
+  const scan = scanOf(budget, projects, read, readTail);
   if (scan === null) return [];
   return rowsOf(sessionFiles(scan, cwds.map((cwd) => join(projects, claudeProjectDir(cwd)))), (file) => claudeRow(scan, file, cwds));
 }
@@ -580,10 +653,8 @@ function codexRow(scan: Scan, file: Found, cwds: readonly string[]): Row | null 
   return row("codex", id, { firstMessage, startedAt, updatedAt: new Date(file.mtimeMs).toISOString() });
 }
 
-function codexSessions(cwds: readonly string[], codexHome: string, budget: Budget, read: SessionHistoryOptions["readHead"]): Row[] {
-  const sessions = join(codexHome, "sessions");
-  const scan = scanOf(budget, sessions, read);
-  if (scan === null) return [];
+function codexRolloutRows(scan: Scan, sessions: string, cwds: readonly string[]): Row[] {
+  const { budget } = scan;
   const desc = (dir: string) => budget.list(dir, (entry) => /^\d+$/.test(entry.name)).map((entry) => entry.name).sort().reverse();
   const files: Found[] = [];
   walk: for (const year of desc(sessions)) {
@@ -596,6 +667,42 @@ function codexSessions(cwds: readonly string[], codexHome: string, budget: Budge
   }
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return rowsOf(files, (file) => codexRow(scan, file, cwds));
+}
+
+function codexSessions(cwds: readonly string[], codexHome: string, budget: Budget, read: SessionHistoryOptions["readHead"]): Row[] {
+  const sessions = join(codexHome, "sessions");
+  const scan = scanOf(budget, sessions, read);
+  if (scan === null) return [];
+  const listed = codexRolloutRows(scan, sessions, cwds);
+  if (listed.length === 0) return listed;
+  // Looking up optional labels cannot displace rollouts or lose labels when the rollout budget is full.
+  const labelsBudget = budget.withStatLimit(CODEX_METADATA_STATS);
+  const index = scanOf(labelsBudget, codexHome, undefined)?.file(join(codexHome, "session_index.jsonl")) ?? null;
+  let names: ReadonlyMap<string, string> | undefined;
+  if (index !== null) {
+    try {
+      const fd = openChecked(labelsBudget, index);
+      try { names = codexIndexedNames(tailLines(fd, index.size, HEAD_BYTES)); } finally { closeSync(fd); }
+    } catch { /* An unavailable index does not hide the rollout. */ }
+  }
+  const metadata = withDatabase(labelsBudget, codexHome, join(codexHome, "state_5.sqlite"), (db) =>
+    codexStoredLabels(db, listed.map(({ id }) => id), { title: TITLE_CHARS * 4, message: MESSAGE_CHARS * 4 }));
+  return listed.map((entry) => {
+    const id = entry.id.toLowerCase();
+    const stored = metadata?.get(id);
+    const storedPrompt = stored?.firstMessage ?? null;
+    const legacyTitle = clip(stored?.legacyTitle ?? null, TITLE_CHARS);
+    const repeatsPrompt = legacyTitle === clip(storedPrompt, TITLE_CHARS) || legacyTitle === clip(entry.firstMessage, TITLE_CHARS);
+    const indexedName = names?.get(id);
+    const title = indexedName === undefined
+      ? clip(stored?.name ?? null, TITLE_CHARS) ?? (repeatsPrompt ? null : legacyTitle)
+      : clip(indexedName, TITLE_CHARS);
+    return {
+      ...entry,
+      title,
+      firstMessage: entry.firstMessage ?? clip(storedPrompt, MESSAGE_CHARS),
+    };
+  });
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -1047,7 +1154,7 @@ export function listSessions(agent: SessionHistoryAgent, cwd: string, options: S
   const ompFolders = () => ompSessionFolders(cwds, spellings(home), spellings(options.tmpdir ?? tmpdir()), budget.platform);
   const rows = ((): Row[] | Promise<Row[]> => {
     switch (agent) {
-      case "claude": return claudeSessions(cwds, home, env, budget, read);
+      case "claude": return claudeSessions(cwds, home, env, budget, read, options.readTail);
       case "codex": return codexSessions(cwds, options.codexHome ?? (env["CODEX_HOME"] || join(home, ".codex")), budget, read);
       case "pi": {
         const sessions = env["PI_CODING_AGENT_SESSION_DIR"] || join(env["PI_CODING_AGENT_DIR"] || join(home, ".pi", "agent"), "sessions");

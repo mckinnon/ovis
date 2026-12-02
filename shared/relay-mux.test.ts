@@ -441,3 +441,12 @@ describe("key proof (device-row-states T71, T72; S2-13 wire)", () => {
     rejects(() => decodeFrame(wire(FrameType.KEY_PROVE, JSON.stringify({ signature: "A".repeat(85) }), 0, 0)));
   });
 });
+
+describe("the members an Ovis from 0.5.10 to 0.5.13 sent for the account's signed list", () => {
+  it("are read past: a PAIR_REQUEST with a card and an AUTH_OK that names a list decode as the frames without them", () => {
+    const pair = { label: "Phone", public_key: spki, commitment: "A".repeat(43) };
+    expect(decodeFrame(wire(FrameType.PAIR_REQUEST, JSON.stringify({ ...pair, list_enc: spki, list_card: "A".repeat(86) }), 0, 0)).payload).toEqual(pair);
+    const ok = { session_id: "a".repeat(32), device_id: "b".repeat(16), role: "drive" as const };
+    expect(decodeFrame(wire(FrameType.AUTH_OK, JSON.stringify({ ...ok, list: { id: "c".repeat(64), seq: 7, hash: "d".repeat(64) } }), 0, 0)).payload).toEqual(ok);
+  });
+});

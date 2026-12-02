@@ -1,13 +1,13 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exportAccountKey, newRecordId, signAccountRecord } from "../../shared/account-records.ts";
 import { DeviceStore, type StoredDevice } from "../devices.ts";
 import { relayConnection, relayDevice, relayFixture } from "../relay/test-helpers.ts";
 import { ADMISSION_FILE } from "./admission-order.ts";
-import { PcAccountState } from "./pc-binding.ts";
+import { bindingFs, PcAccountState, signedListOnDisk, withFileLock } from "./pc-binding.ts";
 import { PendingRedemptions } from "./pending.ts";
 import { signPairProof } from "../../shared/pair-fingerprint.ts";
 
@@ -196,7 +196,8 @@ describe("the PC's account binding (account-pc.json)", () => {
     const second = await linked(devices);
     expect(devices.removeAccountKey(second.key, ACCOUNT, { id: newRecordId(), issuedAt: new Date().toISOString() })).toBe(true);
     expect(devices.revoke(first.id)).toBe(true);
-    expect(pcFile(dir).binding).toEqual({ account: ACCOUNT, bind_id: bindId });
+    // with how long it waits for the device that linked it to list it
+    expect<object | null>(pcFile(dir).binding).toEqual({ account: ACCOUNT, bind_id: bindId, listing_due: expect.any(String) });
 
     // a named clear at the PC: the binding goes, the clear is kept, and the file stays
     devices.clearAccountBinding("unlisted", "account");
@@ -259,4 +260,186 @@ describe("the PC's account binding (account-pc.json)", () => {
     expect(closed.pair(closed.startPairing().code, "New", "drive")).toBeNull();
     expect(existsSync(join(split, ADMISSION_FILE))).toBe(false);
   });
+});
+
+describe("the binding's file, shared by the Ovis servers of one folder", () => {
+  test("a server that read the file before another server changed it learns of a clear when it looks again", async () => {
+    const dir = stateDir();
+    await linked(store(dir));
+    const stale = PcAccountState.open(dir);
+    const held = stale.binding()!;
+    const path = join(dir, ADMISSION_FILE);
+    const disk = JSON.parse(readFileSync(path, "utf8")) as { gen: number; binding: object; clears: unknown[] };
+    let told = 0;
+    stale.onBindingChange(() => { told++; });
+    writeFileSync(path, JSON.stringify({ ...disk, v: 1, gen: disk.gen + 2, binding: null, clears: [...disk.clears, { bind_id: held.bind_id, reason: "revoke_all", by: "pc" }] }));
+    stale.refresh();
+    expect(stale.binding()).toBeNull();
+    expect(told).toBe(1);
+    stale.refresh();
+    expect(told).toBe(1);
+    // a file that does not read changes nothing in memory
+    writeFileSync(path, "{");
+    stale.refresh();
+    expect(stale.binding()).toBeNull();
+  });
+
+  test("the other folder learns a clear it does not hold, written onto what its file holds at that moment", async () => {
+    const [dir, sibling] = [stateDir(), stateDir()];
+    const devices = store(dir);
+    const first = (await linked(devices), PcAccountState.open(dir).binding()!);
+    // the other folder: another binding of the same account
+    await linked(store(sibling));
+    const other = PcAccountState.open(sibling).binding()!;
+    // this folder cleared its own binding: a clear the other folder has to learn
+    expect(devices.clearAccountBinding("revoke_all", "pc")).toBe(true);
+    const mine = PcAccountState.open(dir);
+    // between this folder's read of that file and its write, a server in the other folder records its listing
+    const real = bindingFs.openSync;
+    let raced = false;
+    const racing = spyOn(bindingFs, "openSync").mockImplementation(((...args: Parameters<typeof real>) => {
+      if (!raced && String(args[0]) === `${join(sibling, ADMISSION_FILE)}.lock`) {
+        raced = true;
+        const held = JSON.parse(readFileSync(join(sibling, ADMISSION_FILE), "utf8")) as { binding: object };
+        writeFileSync(join(sibling, ADMISSION_FILE), JSON.stringify({ ...held, binding: { ...held.binding, listing_id: "2".repeat(32) } }));
+      }
+      return real(...args);
+    }) as typeof real);
+    try { mine.takeSibling(sibling); } finally { racing.mockRestore(); }
+    expect(raced).toBe(true);
+    const after = JSON.parse(readFileSync(join(sibling, ADMISSION_FILE), "utf8")) as { binding: { bind_id: string; listing_id?: string }; clears: { bind_id: string }[] };
+    expect(after.clears.map((clear) => clear.bind_id)).toContain(first.bind_id);
+    expect(after.binding).toMatchObject({ bind_id: other.bind_id, listing_id: "2".repeat(32) });
+  });
+
+  test("a file that is there and cannot be read under the lock aborts the write: what another server wrote is not written over", async () => {
+    const dir = stateDir();
+    await linked(store(dir));
+    const stale = PcAccountState.open(dir);
+    const path = join(dir, ADMISSION_FILE);
+    const disk = JSON.parse(readFileSync(path, "utf8")) as { gen: number; binding: object };
+    const theirs = JSON.stringify({ ...disk, gen: disk.gen + 1, binding: { ...disk.binding, listing_id: "3".repeat(32) } });
+    writeFileSync(path, theirs);
+    // the disk gives an error for one read
+    const failing = spyOn(bindingFs, "readFileSync").mockImplementation(() => { throw Object.assign(new Error("i/o error"), { code: "EIO" }); });
+    try { expect(() => stale.admit("pc", "code", null, Date.now())).toThrow(); } finally { failing.mockRestore(); }
+    expect(readFileSync(path, "utf8")).toBe(theirs);
+    // and a file that does not parse is no missing file either
+    writeFileSync(path, "{");
+    expect(() => stale.admit("pc", "code", null, Date.now())).toThrow();
+    expect(readFileSync(path, "utf8")).toBe("{");
+    // the write goes through once the file reads again, and keeps what the other server wrote
+    writeFileSync(path, theirs);
+    stale.admit("pc", "code", null, Date.now());
+    expect(PcAccountState.open(dir).binding()).toMatchObject({ listing_id: "3".repeat(32) });
+  });
+
+  test("a lock that cannot be made ends the write with an error: nothing is written without the lock", async () => {
+    const dir = stateDir();
+    await linked(store(dir));
+    const pc = PcAccountState.open(dir);
+    const before = readFileSync(join(dir, ADMISSION_FILE), "utf8");
+    const refused = spyOn(bindingFs, "openSync").mockImplementation(() => { throw Object.assign(new Error("no access"), { code: "EACCES" }); });
+    try { expect(() => pc.admit("pc", "code", null, Date.now())).toThrow("cannot be locked"); } finally { refused.mockRestore(); }
+    expect(readFileSync(join(dir, ADMISSION_FILE), "utf8")).toBe(before);
+  });
+
+  test("looking at the file again costs no read while it has not changed, and tells nobody of a change that is not the binding", async () => {
+    const dir = stateDir();
+    await linked(store(dir));
+    const mine = PcAccountState.open(dir);
+    let told = 0;
+    mine.onBindingChange(() => { told++; });
+    const reads = spyOn(bindingFs, "readFileSync");
+    try {
+      mine.refresh();
+      mine.refresh();
+      expect(reads).toHaveBeenCalledTimes(0);
+      // another server on this folder records the listing its binding stands on: a pending approval here must stand
+      const path = join(dir, ADMISSION_FILE);
+      const disk = JSON.parse(readFileSync(path, "utf8")) as { binding: object };
+      reads.mockClear();
+      writeFileSync(path, JSON.stringify({ ...disk, binding: { ...disk.binding, listing_id: "1".repeat(32) } }));
+      mine.refresh();
+      expect(reads).toHaveBeenCalledTimes(1);
+      expect(mine.binding()).toMatchObject({ listing_id: "1".repeat(32) });
+      expect(told).toBe(0);
+      mine.refresh();
+      expect(reads).toHaveBeenCalledTimes(1);
+    } finally { reads.mockRestore(); }
+  });
+
+  test("a stale lock that cannot be deleted ends the write with an error after its wait, and hangs nothing", async () => {
+    const dir = stateDir();
+    await linked(store(dir));
+    const pc = PcAccountState.open(dir);
+    const lock = `${join(dir, ADMISSION_FILE)}.lock`;
+    writeFileSync(lock, "");
+    utimesSync(lock, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+    const stuck = spyOn(bindingFs, "unlinkSync").mockImplementation(() => { throw Object.assign(new Error("read-only"), { code: "EROFS" }); });
+    const began = performance.now();
+    try { expect(() => pc.admit("pc", "code", null, Date.now())).toThrow("another Ovis"); } finally { stuck.mockRestore(); }
+    expect(performance.now() - began).toBeLessThan(5_000);
+    rmSync(lock);
+    expect(pc.admit("pc", "code", null, Date.now()).admit_no).toBeGreaterThan(0);
+  });
+
+  test("two writers of the binding's file take turns: one that finds the other at it waits, and a lock nobody holds any more is taken over", async () => {
+    const dir = stateDir();
+    await linked(store(dir));
+    const pc = PcAccountState.open(dir);
+    const lock = `${join(dir, ADMISSION_FILE)}.lock`;
+    // a lock left by a server that ended while it wrote
+    writeFileSync(lock, "");
+    utimesSync(lock, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+    const first = pc.admit("pc", "code", null, Date.now());
+    expect(existsSync(lock)).toBe(false);
+    // one that another server holds right now is waited for, a moment, and the write then fails with nothing written
+    writeFileSync(lock, "");
+    expect(() => pc.admit("pc", "code", null, Date.now())).toThrow();
+    rmSync(lock);
+    expect(pc.admit("pc", "code", null, Date.now()).admit_no).toBe(first.admit_no + 1);
+  });
+
+  test("a file an Ovis that followed its account's signed list wrote (v 2) is not trusted: the PC fails closed, and so does the folder beside it", async () => {
+    const [dir, sibling] = [stateDir(), stateDir()];
+    await linked(store(dir));
+    expect(signedListOnDisk(dir)).toBe(false);
+    const path = join(dir, ADMISSION_FILE);
+    const disk = JSON.parse(readFileSync(path, "utf8")) as { gen: number; binding: object };
+    writeFileSync(path, JSON.stringify({ ...disk, v: 2, gen: disk.gen + 1, binding: { ...disk.binding, list: "ab".repeat(32) } }));
+    expect(signedListOnDisk(dir)).toBe(true);
+    expect(PcAccountState.open(dir).strict).toContain("signed list");
+    expect(store(dir).failsClosed).toBe(true);
+    const other = PcAccountState.open(sibling);
+    other.takeSibling(dir);
+    expect(other.strict).toContain("cannot be trusted");
+  });
+});
+
+test("a stale lock another server took over first is not removed again: only the lock seen stale goes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ovis-lock-race-"));
+  dirs.push(dir);
+  const path = join(dir, ADMISSION_FILE);
+  const lock = `${path}.lock`;
+  // a lock whose process is gone, and a server that is alive
+  const ended = Bun.spawn([process.execPath, "-e", ""], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+  await ended.exited;
+  writeFileSync(lock, String(ended.pid));
+  const alive = String(process.ppid);
+  const read = bindingFs.readFileSync;
+  let replaced = false;
+  // between this writer's look at the dead owner and its reclaim, another writer reclaims the lock and holds a new one
+  const racing = spyOn(bindingFs, "readFileSync").mockImplementation(((...args: Parameters<typeof read>) => {
+    const text = read(...args);
+    if (!replaced && String(args[0]) === lock) {
+      replaced = true;
+      rmSync(lock);
+      writeFileSync(lock, alive);
+    }
+    return text;
+  }) as typeof read);
+  try { expect(() => withFileLock(path, () => "entered")).toThrow("another Ovis"); } finally { racing.mockRestore(); }
+  expect(replaced).toBe(true);
+  expect(readFileSync(lock, "utf8")).toBe(alive);
 });

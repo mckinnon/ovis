@@ -10,9 +10,7 @@ const PAGES = files("ovis-site/**/*.html");
 const HOME = "ovis-site/index.html";
 const PLAY = "https://play.google.com/store/apps/details?id=sh.ovis.app";
 const APP_STORE = "https://apps.apple.com/app/id6824664162";
-const LEFT_OUT: Record<string, string> = {
-  "How much does Ovis cost?": "its \"no analytics\" sentence is under review: the PC side sends anonymous usage counts by default",
-};
+const LEFT_OUT: Record<string, string> = {};
 const UNSTATED = ["aggregateRating", "review", "reviewRating", "softwareVersion", "datePublished", "dateModified", "dateCreated", "releaseNotes", "downloadUrl", "installUrl", "fileSize"];
 
 const decode = (text: string): string =>
@@ -145,6 +143,12 @@ describe("ovis.sh beta page", () => {
     const ids = [...new Set([...`${html(HOME)}\n${read("ovis-site/assets/platform.js")}`.matchAll(/["']\/beta\/#([\w-]+)["']/g)].map(([, id]) => id!))];
     fail(BETA_PAGES.flatMap((file) => ids.filter((id) => !html(file).includes(` id="${id}"`)).map((id) => `${file}: no id="${id}"`)),
       `${HOME} and ovis-site/assets/platform.js link to these sections of the beta page: give each beta page an element with that id, or change the links:`);
+  });
+
+  it("downloads the desktop app's beta on a Mac, not the older Mac app", () => {
+    const beta = "https://github.com/devswha/ovis/releases/download/desktop-beta/Ovis-mac-arm64.dmg";
+    fail(BETA_PAGES.filter((file) => !html(file).includes(`<a href="${beta}">`) || html(file).includes("https://ovis.sh/Ovis.dmg")),
+      `The beta pages' Mac tile downloads the desktop app's beta (${beta}, the Mac build .github/workflows/beta.yml publishes), not the older Ovis.dmg:`);
   });
 });
 

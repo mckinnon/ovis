@@ -8,13 +8,14 @@ import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { ConversationMonitor } from "./conversation-monitor.ts";
 import { FakeAccountService } from "../shared/account-service-fake.ts";
-import { ACCOUNT, registerSnapshotPc } from "./account/listed-pc.test-helpers.ts";
+import { pressInto, registerSnapshotPc } from "./account/listed-pc.test-helpers.ts";
 import { createServer } from "./index.ts";
 import { AgentDetector, catalogLocator } from "./agent-catalog-detect.ts";
 import * as appModule from "./index.ts";
 import * as herdrClient from "./herdr/client.ts";
 import type { AgentKind, AgentStatus, ApiError, HealthAuth, IntegrationsResponse, LanExposure, PortalStatus, SecuritySummary, PushKey, RemoteAccess, SessionSnapshot, TabMoved, TabMovedToWorkspace, PaneFindResponse, PaneReadResult, UsageReport, WorkspaceCreated, WorktreeListing, WorktreeOpened, WorktreeRemoved } from "../shared/protocol.ts";
 import { SUPPORTED_AGENT_KINDS } from "../shared/supported-agents.ts";
+import { HARNESS_TOOL_DEFAULT } from "../shared/harness-tool.ts";
 import { HerdrUpdater } from "./herdr-update.ts";
 import { PortalService } from "./portal.ts";
 import { noInstalledNotes, noUpdateNotes, unmanagedUpdateStatus, type HerdrUpdateStatus, type InstalledNotes, type UpdateNotes, type UpdateStatus } from "../shared/update.ts";
@@ -28,6 +29,7 @@ import { HerdrSocket } from "../src/lib/ws.ts";
 import { HerdrError, herdrRpc, paneRead, paneSplit, ping, sessionSnapshot, subscribeEvents, tabCreate, workspaceCreate, workspaceClose } from "./herdr/client.ts";
 import { startFakePushService, type FakePushService } from "./push.fake.ts";
 import { descriptorPath, type BridgeDescriptor } from "./bridge.ts";
+import { ownProcesses } from "../scripts/own-processes.ts";
 import { handleMachineRequest } from "./machine-api.ts";
 import type { MachineManager } from "./machines.ts";
 import { TailnetIdentitySource } from "./tailscale.ts";
@@ -196,11 +198,11 @@ describe("Agy conversation API", () => {
       const url = `http://127.0.0.1:${app.port}/api/pane/conversation?pane_id=${encodeURIComponent(paneId)}`;
       expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], unavailable: "unreadable" });
       db = new Database(join(root, "conversations", `${id}.db`));
-      db.exec("PRAGMA journal_mode=WAL; CREATE TABLE steps(idx INTEGER PRIMARY KEY)");
+      db.exec("PRAGMA journal_mode=WAL; CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER NOT NULL DEFAULT 3)");
       const empty = await (await fetch(url)).json();
       expect(empty.source).toBe("agy-transcript"); expect(empty.turns).toEqual([]);
       const row = (step_index: number, type: string, content: string) => JSON.stringify({ step_index, type, status: "DONE", content }) + "\n";
-      db.exec("INSERT INTO steps VALUES (0), (1)");
+      db.exec("INSERT INTO steps(idx) VALUES (0), (1)");
       writeFileSync(path, row(0, "USER_INPUT", "fictional prompt") + row(1, "GENERIC", "x".repeat(5000)));
       const first = await fetch(url), body = await first.json();
       expect(body.source).toBe("agy-transcript");
@@ -210,13 +212,13 @@ describe("Agy conversation API", () => {
       const ref = body.turns[1].parts[0].output_ref;
       const outputUrl = `http://127.0.0.1:${app.port}/api/pane/conversation/tool-output?${new URLSearchParams({ pane_id: paneId, ref })}`;
       expect(await (await fetch(outputUrl)).text()).toBe("x".repeat(5000));
-      db.exec("INSERT INTO steps VALUES (2)");
+      db.exec("INSERT INTO steps(idx) VALUES (2)");
       appendFileSync(path, row(2, "PLANNER_RESPONSE", "Finished"));
       const completed = await fetch(url, { headers: { "if-none-match": first.headers.get("etag")! } });
       expect(completed.status).toBe(200);
       expect((await completed.json()).activity).toBe("idle");
       expect(completed.headers.get("etag")).not.toBe(first.headers.get("etag"));
-      db.exec("INSERT INTO steps VALUES (3)");
+      db.exec("INSERT INTO steps(idx) VALUES (3)");
       appendFileSync(path, row(3, "USER_INPUT", "New work"));
       expect((await (await fetch(url)).json()).activity).toBe("working");
       const changes: string[] = [];
@@ -345,6 +347,29 @@ describe("GET /api/pane/plan", () => {
       expect(body.error.code).toBe(code);
       expect(typeof body.error.message).toBe("string");
     }
+  });
+});
+
+describe("/api/pane/model", () => {
+  const post = (body: unknown, path = "/api/pane/model") => fetch(base() + path, { method: "POST", headers: { "content-type": "application/json", "x-herdr-machine": "1" }, body: JSON.stringify(body) });
+  const code = async (response: Response) => [response.status, ((await response.json()) as ApiError).error.code] as const;
+
+  it("answers a pane whose agent it cannot ask as data 404, and refuses a malformed change before asking herdr", async () => {
+    const owned = await workspaceCreate({ cwd: tmpdir(), label: "ovis-test-pane-model" });
+    const paneId = owned.root_pane.pane_id;
+    try {
+      expect(await code(await fetch(`${base()}/api/pane/model?pane_id=${paneId}`))).toEqual([404, "no_model_control"]);
+      // an agent herdr reports in the pane is not a data path: where agent tools do not run (no FAP terminal driver to
+      // type its /model), a terminal Claude Code is picked in its terminal, and the answer says so
+      await herdrRpc("pane.report_agent", { pane_id: paneId, source: "ovis-test", agent: "claude", state: "idle" });
+      expect(await code(await fetch(`${base()}/api/machines/local/pane/model?pane_id=${paneId}`))).toEqual([404, "model_in_terminal"]);
+      expect(await code(await post({ pane_id: paneId, model: "opus" }))).toEqual([404, "model_in_terminal"]);
+      expect(await code(await post({ pane_id: paneId, model: "opus" }, "/api/machines/local/pane/model"))).toEqual([404, "model_in_terminal"]);
+    } finally { await workspaceClose(owned.workspace.workspace_id); }
+    expect(await code(await fetch(`${base()}/api/pane/model`))).toEqual([400, "missing_pane_id"]);
+    expect(await code(await post({ model: "opus" }))).toEqual([400, "missing_pane_id"]);
+    expect(await code(await post({ pane_id: "w9999:p9999", model: "opus", effort: "high" }))).toEqual([400, "invalid_model_change"]);
+    expect(await code(await fetch(`${base()}/api/pane/model?pane_id=w9999:p9999`, { method: "PUT" }))).toEqual([400, "method_not_allowed"]);
   });
 });
 
@@ -574,22 +599,23 @@ describe("GET /api/pane/conversation/search", () => {
 });
 
 describe("usage API", () => {
-  it.each([false, true])("serializes missing_commands when Linux secret-tool availability is %s", async (installed) => {
-    const usageState = mkdtempSync(join(tmpdir(), "herdr-usage-missing-command-"));
+  it("serves Antigravity's limits from its own CLI on Linux without secret-tool, and names no missing command", async () => {
+    const usageState = mkdtempSync(join(tmpdir(), "herdr-usage-antigravity-cli-"));
+    mkdirSync(join(usageState, ".gemini", "antigravity-cli"), { recursive: true });
     const usage = new UsageService({
       home: usageState, env: {}, platform: "linux", now: () => Date.parse("2026-10-06T00:00:00Z"),
-      keychain: async () => ({ status: "missing" }), run: async () => null,
-      has: (command) => command !== "secret-tool" || installed,
-      fetch: async () => { throw new Error("usage must not fetch without credentials"); },
+      keychain: async () => { throw new Error("usage must not read Antigravity's sign-in"); },
+      run: async (argv) => argv[0] === "agy" ? JSON.stringify({ status: "SUCCESS", command: { data: { groups: [{ buckets: [{ id: "gemini-weekly", remaining_fraction: 0.5 }] }] } } }) : null,
+      has: (command) => command !== "secret-tool",
+      fetch: async () => { throw new Error("usage must not ask Antigravity's quota service"); },
     }, USAGE_PROVIDERS.filter((provider) => provider.id === "antigravity"));
     const app = createServer({ port: 0, stateDir: usageState, usage });
     try {
       const response = await fetch(`http://localhost:${app.port}/api/usage`);
       expect(response.status).toBe(200);
       const report: UsageReport = await response.json();
-      expect(report.providers).toEqual([]);
-      if (installed) expect(report).not.toHaveProperty("missing_commands");
-      else expect(report.missing_commands).toEqual([{ provider: "antigravity", command: "secret-tool" }]);
+      expect(report.providers).toMatchObject([{ id: "antigravity", problem: null, windows: [{ kind: "week", used_percent: 50 }] }]);
+      expect(report).not.toHaveProperty("missing_commands");
     } finally { app.stop(); rmSync(usageState, { recursive: true, force: true }); }
   });
 
@@ -2243,6 +2269,34 @@ describe("workspace and discovery endpoints", () => {
     }
   }, 30_000);
 
+  it("hands the checkout the browser confirmed to the delete, so a core refuses one its workspace no longer names (#4211)", async () => {
+    const asked: unknown[][] = [];
+    const removing = spyOn(herdrClient, "worktreeRemove").mockImplementation(async (...args) => {
+      asked.push(args);
+      return { type: "worktree_removed", workspace_id: args[0], path: "/confirmed", forced: args[1] };
+    });
+    const post = (body: unknown) => fetch(`${base()}/api/worktree/remove`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    try {
+      expect((await post({ workspace_id: "w1", expected_checkout: "/confirmed" })).status).toBe(200);
+      expect((await post({ workspace_id: "w1", force: true, expected_checkout: "/confirmed", expected_git_id: "1:2:3" })).status).toBe(200);
+      // an older client confirms no path: its delete goes as before
+      expect((await post({ workspace_id: "w1" })).status).toBe(200);
+      for (const wrong of ["relative/path", "", 7]) {
+        const refused = await post({ workspace_id: "w1", expected_checkout: wrong });
+        expect(refused.status).toBe(400);
+        expect(((await refused.json()) as ApiError).error.code).toBe("invalid_expected_checkout");
+      }
+      for (const wrong of ["", 7]) {
+        const refused = await post({ workspace_id: "w1", expected_checkout: "/confirmed", expected_git_id: wrong });
+        expect(refused.status).toBe(400);
+        expect(((await refused.json()) as ApiError).error.code).toBe("invalid_expected_git_id");
+      }
+      expect(asked).toEqual([["w1", false, undefined, { expected_checkout: "/confirmed" }], ["w1", true, undefined, { expected_checkout: "/confirmed", expected_git_id: "1:2:3" }], ["w1", false, undefined, undefined]]);
+    } finally {
+      removing.mockRestore();
+    }
+  });
+
   it("starts a worktree asked from a workspace on a linked checkout at the repository's own workspace", async () => {
     const repo = mkdtempSync(join(tmpdir(), "ovis-worktree-linked-"));
     const git = (...args: string[]) => Bun.spawnSync(["git", "-c", "user.name=ovis test", "-c", "user.email=test@example.invalid", ...args], { cwd: repo, stdout: "pipe", stderr: "pipe" });
@@ -3043,6 +3097,43 @@ describe("WebSocket /ws", () => {
     ws.close();
   }, 30000);
 
+  it("streams a reverse-video cell on the default colours as reverse video, drawn in the viewer's theme (#5136)", async () => {
+    const created = await workspaceCreate({ cwd: tmpdir(), label: "ovis-test-reverse-video" });
+    const paneId = created.root_pane.pane_id;
+    const ws = new WebSocket(`ws://localhost:${server.port}/ws`);
+    try {
+      let stream = "";
+      let attached: () => void = () => {};
+      const streaming = new Promise<void>((resolve) => { attached = resolve; });
+      const cell = new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`no reverse-video cell within 15s: ${JSON.stringify(stream.slice(-400))}`)), 15_000);
+        ws.addEventListener("message", (event) => {
+          const msg = JSON.parse(String((event as MessageEvent).data));
+          if (msg.type !== "pty-data" || msg.pane_id !== paneId) return;
+          stream += msg.data;
+          attached();
+          const style = /A\x1b\[([\d;]*)m \x1b/.exec(stream)?.[1];
+          if (style !== undefined) {
+            clearTimeout(timer);
+            resolve(style);
+          }
+        });
+      });
+      await new Promise<void>((resolve) => ws.addEventListener("open", () => resolve()));
+      ws.send(JSON.stringify({ type: "attach", pane_id: paneId, cols: 80, rows: 24 }));
+      // an attach that never streams fails by the cell's deadline instead of waiting here
+      await Promise.race([streaming, cell]);
+      // the cursor Claude Code draws itself: a reverse-video space
+      await herdrRpc("pane.send_text", { pane_id: paneId, text: "clear; printf 'A\\033[7m \\033[0mB\\n'\n" });
+      const style = await cell;
+      expect(style.split(";")).toContain("7");
+      expect(style).not.toContain("48;2;255;255;255");
+    } finally {
+      ws.close();
+      await workspaceClose(created.workspace.workspace_id);
+    }
+  }, 30000);
+
   it("rejects a malformed websocket frame without dropping the connection", async () => {
     const ws = new WebSocket(`ws://localhost:${server.port}/ws`);
     await new Promise<void>((resolve) => ws.addEventListener("open", () => resolve()));
@@ -3686,8 +3777,7 @@ describe("WebSocket client leaving mid-attach", () => {
   }
 
   function attachProcessCount(terminalId: string): number {
-    const found = Bun.spawnSync(["pgrep", "-f", `terminal attach ${terminalId}`]);
-    return found.stdout.toString().split("\n").filter(Boolean).length;
+    return ownProcesses(new RegExp(`terminal attach ${terminalId}`)).length;
   }
 
   async function waitForAttachGone(terminalId: string, ms: number): Promise<void> {
@@ -3852,7 +3942,7 @@ describe("web push", () => {
     expect(pushed!.vapidValid).toBe(true);
   }, 40_000);
 
-  it("sends no device an alert while a connected page says it is in use, and alerts again once it is not (#751)", async () => {
+  it("does not alert for a question answered while a connected page is in use, then alerts once it is not (#751)", async () => {
     let created: Awaited<ReturnType<typeof workspaceCreate>> | undefined;
     let dir: string | undefined;
     let device: FakePushService | undefined;
@@ -3891,11 +3981,11 @@ describe("web push", () => {
         blocked = await report("blocked");
       }
       expect(blocked).toBe(true);
+      expect(await report("working")).toBe(true);
       await bridge.alertsSettled();
       expect(alerts()).toHaveLength(0);
 
       await tell(false);
-      expect(await report("working")).toBe(true);
       expect(await report("blocked")).toBe(true);
       const pushed = await device.waitFor((push) => push.payload.pane_id === paneId, "alert once no page is in use", 5_000);
       expect(pushed.payload.body).toBe("waiting for your input");
@@ -4306,7 +4396,7 @@ describe("pairing and identity", () => {
       const phone = await pair("Phone");
       const tablet = await pair("Tablet");
       if (bound) {
-        server.context.services.devices.bindByService(ACCOUNT);
+        await pressInto(service, server.context.services);
         expect(await server.context.services.accountMailbox.readSnapshot()).toMatchObject({ committed: true });
       }
       const asDevice = await fetch(`${base()}/api/devices/revoke-all`, { method: "DELETE", headers: guard });
@@ -4997,10 +5087,12 @@ describe("GET /api/sessions/history", () => {
           if (phase === "server creation") throw failure;
           const app = createApp(...args);
           stop = app.stop;
+          const appStop = app.stop;
           const stopping = spyOn(app, "stop").mockImplementation(() => {
-            stop!();
+            const drained = appStop();
             stopped = true;
             if (phase === "server stop") throw failure;
+            return drained;
           });
           restores.push(() => stopping.mockRestore());
           return app;
@@ -5297,7 +5389,7 @@ describe("POST /api/sessions/resume", () => {
 
   beforeAll(async () => {
     if (!NATIVE) return;
-    config = mkdtempSync("/tmp/hwr-");
+    config = mkdtempSync(join(tmpdir(), "hwr-"));
     root = mkdtempSync(join(tmpdir(), "ovis-claude-resume-"));
     home = join(root, "home");
     alternate = join(root, "alternate-store");
@@ -5455,10 +5547,25 @@ setInterval(() => {}, 1 << 30);
     expect(JSON.stringify(refusals)).not.toMatch(/alternate|prompt|missing-store/);
   }, 90_000);
 
+  it.skipIf(!NATIVE)("refuses wrapped Resume with a valid store key without creating a tab", async () => {
+    const store = join(root, "wrapped-store");
+    writeSession(store, ID, "wrapped store prompt");
+    const plain = await sourcePane(store, undefined, "env HERDR_AGENT=claude claude");
+    const [, original] = await list(plain.pane);
+    const key = original.sessions.find((row) => row.id === ID)!.resume!.source!.store_key;
+    const wrapped = await sourcePane(store, undefined,
+      `env HERDR_AGENT=claude bash -c 'exec -a claude "$@"' bash node ${JSON.stringify(join(root, "claude.cjs"))}`);
+    const tabs = await tabsOf(workspaceId);
+    const [status, answer] = await resume({ workspace_id: workspaceId, pane_id: wrapped.pane, agent: "claude", session_id: ID, store_key: key });
+    expect([status, answer.error?.code, await tabsOf(workspaceId)]).toEqual([409, "launch_wrapped", tabs]);
+    const [listed, history] = await list(wrapped.pane);
+    expect([listed, history.sessions.find((row) => row.id === ID)?.resume]).toEqual([200, null]);
+  }, 30_000);
+
   it.skipIf(!NATIVE)("a source shell without the override is no proof: herdr exporting one withholds Resume before any tab", async () => {
     const implicitKey = (await list((await sourcePane(null)).pane))[1].sessions[0]!.resume!.source!.store_key;
     const exportedSession = "resume-exported";
-    const exportedConfig = mkdtempSync("/tmp/hwr-");
+    const exportedConfig = mkdtempSync(join(tmpdir(), "hwr-"));
     const exportedSocket = join(exportedConfig, "herdr", "sessions", exportedSession, "herdr.sock");
     const exportedRpc = <T,>(method: string, params: Record<string, unknown>) => herdrRpc<T>(method, params, exportedSocket);
     const defaultBefore = readFileSync(transcript(join(home, ".claude"), ID), "utf8");
@@ -5520,7 +5627,7 @@ setInterval(() => {}, 1 << 30);
 // The shared preferences (shared/preferences.ts) over HTTP and the event stream: the muted panes
 // are always in the document, the first mute is a change of the empty list, a watching device
 // reads and cannot write, and two tabs' changes land as two revisions with both kept.
-const namedPreferences = <T extends object>(doc: T) => ({ ...doc, state_id: expect.stringMatching(/^[0-9a-f]{32}$/) });
+const namedPreferences = (doc: SharedPreferences) => ({ ...doc, settings: { ...doc.settings, agentHarnessTool: HARNESS_TOOL_DEFAULT }, state_id: expect.stringMatching(/^[0-9a-f]{32}$/) });
 
 describe("shared preferences API", () => {
   const guard = { "x-herdr-machine": "1", "content-type": "application/json" };
@@ -5563,9 +5670,9 @@ describe("shared preferences API", () => {
     const put = (body: unknown, extra: Record<string, string> = {}) => fetch(`${base}/api/preferences`, { method: "PUT", headers: { ...headers, ...extra }, body: typeof body === "string" ? body : JSON.stringify(body) });
     const abort = new AbortController();
     try {
-      expect(await (await fetch(`${base}/api/preferences`, { headers })).json()).toEqual({ revision: 0, settings: {}, muted_panes: [] });
+      expect(await (await fetch(`${base}/api/preferences`, { headers })).json()).toEqual({ revision: 0, settings: { agentHarnessTool: HARNESS_TOOL_DEFAULT }, muted_panes: [] });
       const events = await openEvents(base, headers, abort);
-      expect(await events.next("the opening document", (document) => document.revision === 0)).toEqual({ revision: 0, settings: {}, muted_panes: [] });
+      expect(await events.next("the opening document", (document) => document.revision === 0)).toEqual({ revision: 0, settings: { agentHarnessTool: HARNESS_TOOL_DEFAULT }, muted_panes: [] });
       const first = await put({ settings: {}, muted_panes: ["w1:p1"] });
       expect(first.status).toBe(200);
       expect(await first.json()).toEqual(namedPreferences({ revision: 1, settings: {}, muted_panes: ["w1:p1"] }));
@@ -5597,10 +5704,11 @@ describe("shared preferences API", () => {
     const headers = { ...guard, authorization: "Bearer test-preferences" };
     const abort = new AbortController();
     try {
-      expect(await (await fetch(`${base}/api/preferences`, { headers })).json()).toEqual({ ...stored, muted_panes: [] });
+      const advertised = { ...stored, settings: { ...stored.settings, agentHarnessTool: HARNESS_TOOL_DEFAULT }, muted_panes: [] };
+      expect(await (await fetch(`${base}/api/preferences`, { headers })).json()).toEqual(advertised);
       expect(JSON.parse(readFileSync(join(root, "preferences.json"), "utf8"))).toEqual(stored);
       const events = await openEvents(base, headers, abort);
-      expect(await events.next("the opening document", (document) => document.revision === 4)).toEqual({ ...stored, muted_panes: [] });
+      expect(await events.next("the opening document", (document) => document.revision === 4)).toEqual(advertised);
       const first = await fetch(`${base}/api/preferences`, { method: "PUT", headers, body: JSON.stringify({ settings: {}, muted_panes: ["w1:p1"] }) });
       expect(await first.json()).toEqual(namedPreferences({ revision: 5, settings: { theme: "dark" }, pins: ["local:w1:p1"], muted_panes: ["w1:p1"] }));
       expect(JSON.parse(readFileSync(join(root, "preferences.json"), "utf8"))).toEqual({ revision: 5, settings: { theme: "dark" }, pins: ["local:w1:p1"] });

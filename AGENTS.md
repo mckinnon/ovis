@@ -1,6 +1,6 @@
 # Ovis
 
-Browser UI for the herdr terminal multiplexer: a React 19 + xterm.js client (`src/`), a Bun
+Browser UI for the herdr terminal multiplexer: a React 19 + libghostty client (`src/`), a Bun
 backend (`server/`) that bridges herdr's unix-socket API, and the wire contract both import
 (`shared/`). herdr owns every pty, scrollback and agent state; this app is only a bridge.
 
@@ -17,7 +17,7 @@ to change. Also read [server/AGENTS.md](server/AGENTS.md) and [src/AGENTS.md](sr
 - `pane.process_info` takes `pane_id`, not `target` (with `target` herdr answers for the focused
   pane).
 - Never rebuild an attached terminal from `pane.read`: the attach stream is the truth. Only a
-  mirrored pane (Windows, or no PTY host: neither the Rust host nor Node) is drawn from
+  mirrored pane (Windows, or no PTY host: the Rust host cannot run there) is drawn from
   `pane.read`, so never assume a pty exists.
 - Nothing the user typed is sent automatically after a disconnect: it waits in a draft until the
   user sends or discards it.
@@ -47,10 +47,10 @@ to change. Also read [server/AGENTS.md](server/AGENTS.md) and [src/AGENTS.md](sr
 ## Maintainer workflow
 - A merge goes through `pr-merge <PR>` only (`pr-merge --help`; `--check` prints the gates and
   merges nothing). It never passes `--admin`.
-- These stay an open PR until the maintainer gives his word: a release, the README, a UI change
-  he has not seen (before and after screenshots first), an HTTP/WS contract, a workflow change
-  that removes or weakens a check or touches secrets, permissions, triggers or fork handling, and
-  an outside contributor's feature or docs PR. A PR he tests himself waits for his word too.
+- These stay an open PR until the maintainer gives his word: a release, the README, an HTTP/WS
+  contract, a workflow change that removes or weakens a check or touches secrets, permissions,
+  triggers or fork handling, and an outside contributor's feature or docs PR. A PR he tests
+  himself waits for his word too.
 - Never push a `v*` tag by hand: installed updaters act on tags alone.
 - One session that edits files per worktree. A session never removes the worktree it runs in, and
   removes another only when no agent is working there and `git status` there is clean: with
